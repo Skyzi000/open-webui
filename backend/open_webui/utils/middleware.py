@@ -3594,7 +3594,9 @@ async def process_chat_payload(
             )
         )
     if initial_output:
-        form_data['messages'].extend(convert_output_to_messages(initial_output, raw=True))
+        form_data['messages'].extend(
+            convert_output_to_messages(initial_output, raw=True, reasoning_format=get_reasoning_format(model))
+        )
         metadata['initial_output'] = initial_output
 
     compaction_state['summary_prefix'] = _summary_prefix_shaper(request_filter)

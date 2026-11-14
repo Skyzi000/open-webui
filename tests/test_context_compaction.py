@@ -4387,6 +4387,101 @@ def test_forced_tool_choice_is_lifted_only_for_the_summary(monkeypatch, chat, ke
     assert current['summaries'][0].get('functions') == sent.get('functions')
 
 
+def _stored_lookup(index, **call):
+    return [
+        {
+            'type': 'function_call',
+            'id': f'fc{index}',
+            'call_id': f'call{index}',
+            'name': 'lookup',
+            'status': 'completed',
+            **call,
+        },
+        {
+            'type': 'function_call_output',
+            'call_id': f'call{index}',
+            'status': 'completed',
+            'output': [{'type': 'input_text', 'text': f'RESULT {index}'}],
+        },
+    ]
+
+
+def _stored_lookup_reply(text, *calls):
+    return [
+        *(item for call in calls for item in call),
+        {
+            'type': 'message',
+            'id': 'msg',
+            'role': 'assistant',
+            'status': 'completed',
+            'content': [{'type': 'output_text', 'text': text}],
+        },
+    ]
+
+
+def test_a_chat_stored_up_to_0_13_0_keeps_its_history_ref(monkeypatch):
+    middleware, current = _shared_prefix_harness(monkeypatch)
+    dispatched = {'name': 'call_tool', 'arguments': '{"tool_name":"lookup","params":"{\\"round\\":2}"}'}
+    current['history'] = [
+        {'id': 'u0', 'parentId': None, 'role': 'user', 'content': 'Look things up'},
+        {
+            'id': 'a0',
+            'parentId': 'u0',
+            'role': 'assistant',
+            'content': 'Looked them up',
+            'output': _stored_lookup_reply(
+                'Looked them up',
+                _stored_lookup(0, arguments='{"round":0}'),
+                _stored_lookup(1, arguments='{"query": "\\u3042"}'),
+                _stored_lookup(2, arguments='{"round":2}', provider_function=dispatched),
+            ),
+        },
+        {
+            'id': 'u1',
+            'parentId': 'a0',
+            'role': 'user',
+            'content': 'Again',
+            'contextSummary': 'Three rounds were looked up',
+        },
+        {
+            'id': 'a1',
+            'parentId': 'u1',
+            'role': 'assistant',
+            'content': 'Looked again',
+            'output': _stored_lookup_reply('Looked again', _stored_lookup(3, arguments='{"round":3}')),
+        },
+        {'id': 'u3', 'parentId': 'a1', 'role': 'user', 'content': 'Continue'},
+    ]
+
+    def call_record(index, arguments, name='lookup'):
+        function = {'arguments': arguments, 'name': name}
+        calls = [{'function': function, 'id': f'call{index}', 'type': 'function'}]
+        return [
+            {'content': '', 'role': 'assistant', 'tool_calls': calls},
+            {'content': f'RESULT {index}', 'role': 'tool', 'tool_call_id': f'call{index}'},
+        ]
+
+    # The text and ref the fork gave this chat up to Open WebUI 0.13.0; stored summaries and tool calls may name the ref.
+    hashed_before = '\n'.join(
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        for record in [
+            {'content': 'Look things up', 'role': 'user'},
+            *call_record(0, '{"round":0}'),
+            *call_record(1, '{"query": "\\u3042"}'),
+            *call_record(2, dispatched['arguments'], 'call_tool'),
+            {'content': 'Looked them up', 'role': 'assistant'},
+        ]
+    )
+    ref_before = 'history:5af1959caf1ed543bffce0b36f73c1ef0eee40224505fcc80b740d88ee7d3a74'
+
+    sent, state = asyncio.run(current['send'](_quiet_config(soft_trigger_ratio=0)))
+
+    summary = next(message['content'] for message in sent['messages'] if compaction.is_summary_message(message))
+    reader = state['externalized_refs']['registry'][middleware.REF_EXEC_TOOL_NAME]['callable']
+    assert summary.endswith(f'<history_ref>{ref_before}</history_ref></auto_compaction_context>')
+    assert asyncio.run(reader(f'cat {ref_before}')) == hashed_before
+
+
 def test_a_separate_summary_model_reads_the_messages_without_tools_or_system(monkeypatch):
     _middleware, current = _shared_prefix_harness(monkeypatch, compaction_model='small')
     compacting = _quiet_config(token_threshold=600, token_cap=600)
