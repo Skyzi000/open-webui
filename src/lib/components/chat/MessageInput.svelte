@@ -2319,6 +2319,7 @@
 								{#if ringVisible}
 									<Tooltip
 										content={`${$i18n.t('Context')}:<br>${ringTooltipContent}`}
+										allowHTML={true}
 										placement="top"
 										className="absolute top-1.5 right-2.5 z-20 flex h-7 w-7 items-center justify-center"
 									>
