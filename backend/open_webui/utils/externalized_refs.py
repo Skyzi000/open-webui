@@ -324,17 +324,10 @@ async def _capture_projections(
             else:
                 source_id = id(source)
                 if source_id not in classified_by_text_id:
-                    markers = _citation_marker_chars(
-                        source,
-                        threshold_tokens=threshold_tokens,
-                        count_tokens=count_tokens,
-                    )
-                    # A body past the byte cap is eligible whatever it holds, so only a shorter one is sliced off.
-                    short = len(source) - markers <= REF_EXEC_RESPONSE_MAX_BYTES
                     classified_by_text_id[source_id] = (
                         make_ref_entry(source, kind='tool')
                         if _is_externalization_eligible(
-                            source[markers:] if short else source,
+                            source,
                             threshold_tokens=threshold_tokens,
                             count_tokens=count_tokens,
                         )
@@ -456,6 +449,7 @@ async def externalize_refs(
     seed_entries: Iterable[RefEntry] = (),
     render_cache: dict[tuple[str, int, Any], str] | None = None,
     install_reader: bool = True,
+    output_max_chars: Callable[[], Awaitable[int | None]] | None = None,
 ) -> bool:
     """Install or extend one Core-owned reader and project eligible tool messages.
 
@@ -511,6 +505,7 @@ async def externalize_refs(
                 catalog,
                 threshold_tokens=threshold_tokens,
                 count_tokens=count_tokens,
+                output_max_chars=output_max_chars,
             )
         else:
             catalog = reader.__externalized_ref_catalog__
@@ -1057,34 +1052,9 @@ def _preview_fits(
     return tokens is not None and tokens < threshold_tokens
 
 
-def _citation_marker_chars(
-    text: str,
-    *,
-    threshold_tokens: int,
-    count_tokens: Callable[[str], int | None] | None,
-) -> int:
-    """Length of the citation markers Core prepended to a tool result.
-
-    The markers label the result rather than belong to it, so they stay whole and
-    outside the size budget: eligibility and the preview are judged on what follows.
-    A run that would not fit a preview of its own is ordinary text, which bounds
-    how much a result that merely starts like markers can keep raw.
-    """
-
-    end = 0
-    while end <= REF_EXEC_RESPONSE_MAX_BYTES and text.startswith('<source id="', end):
-        line_end = text.find('\n', end)
-        if line_end < 0 or not text.endswith('></source>', end, line_end):
-            break
-        end = line_end + 1
-    if not 0 < end <= REF_EXEC_RESPONSE_MAX_BYTES:
-        return 0
-    return end if _preview_fits(text[:end], threshold_tokens=threshold_tokens, count_tokens=count_tokens) else 0
-
-
-def _preview_at_retained(entry: RefEntry, retained_bytes: int, pinned_bytes: int) -> tuple[str | None, int, int]:
-    prefix_end, prefix_bytes = _utf8_prefix_end(entry.text, 0, pinned_bytes + retained_bytes // 2)
-    suffix_start = _utf8_suffix_start(entry, pinned_bytes + retained_bytes - prefix_bytes)
+def _preview_at_retained(entry: RefEntry, retained_bytes: int) -> tuple[str | None, int, int]:
+    prefix_end, prefix_bytes = _utf8_prefix_end(entry.text, 0, retained_bytes // 2)
+    suffix_start = _utf8_suffix_start(entry, retained_bytes - prefix_bytes)
     return _preview_at(entry, prefix_end, suffix_start), prefix_end, suffix_start
 
 
@@ -1126,25 +1096,22 @@ def _render_ref_preview(
     if entry.utf8_bytes < 2:
         return None
 
-    pinned_chars = _citation_marker_chars(entry.text, threshold_tokens=threshold_tokens, count_tokens=count_tokens)
-    pinned_bytes = len(entry.text[:pinned_chars].encode('utf-8'))
-
     def fits(candidate: str) -> bool:
-        return _preview_fits(candidate[pinned_chars:], threshold_tokens=threshold_tokens, count_tokens=count_tokens)
+        return _preview_fits(candidate, threshold_tokens=threshold_tokens, count_tokens=count_tokens)
 
     # The marker varies only with the digit counts of N and M, both bounded by
     # the source size, so this overhead is an upper bound for every candidate.
     marker_overhead = (
         len(_truncated_marker(f'tail -c +{entry.utf8_bytes + 1} {entry.ref} | head -c {entry.utf8_bytes}')) + 1
     )
-    high = min(entry.utf8_bytes - pinned_bytes - 1, REF_EXEC_RESPONSE_MAX_BYTES - marker_overhead)
+    high = min(entry.utf8_bytes - 1, REF_EXEC_RESPONSE_MAX_BYTES - marker_overhead)
     best: str | None = None
     best_prefix_end = 0
     best_suffix_start = len(entry.text)
     low = 0
     while low <= high:
         retained = (low + high) // 2
-        candidate, prefix_end, suffix_start = _preview_at_retained(entry, retained, pinned_bytes)
+        candidate, prefix_end, suffix_start = _preview_at_retained(entry, retained)
         if candidate is not None and fits(candidate):
             best, best_prefix_end, best_suffix_start = candidate, prefix_end, suffix_start
             low = retained + 1
@@ -1536,9 +1503,11 @@ def _execute_reader(
     catalog: dict[str, RefEntry],
     threshold_tokens: int,
     count_tokens: Callable[[str], int | None] | None,
+    max_chars: int | None = None,
 ) -> str:
     def response_fits(value: str) -> bool:
-        return not _is_externalization_eligible(
+        # Core cuts any longer tool result, which would drop the marker that continues the read.
+        return (max_chars is None or len(value) <= max_chars) and not _is_externalization_eligible(
             value,
             threshold_tokens=threshold_tokens,
             count_tokens=count_tokens,
@@ -1625,6 +1594,7 @@ def _new_reader(
     *,
     threshold_tokens: int,
     count_tokens: Callable[[str], int | None] | None,
+    output_max_chars: Callable[[], Awaitable[int | None]] | None = None,
 ) -> Callable[[str], Any]:
     async def reader(command: str = '') -> str:
         """Read request-local externalized content with bounded text commands.
@@ -1641,12 +1611,14 @@ def _new_reader(
                 return REF_EXEC_USAGE_ERROR
             stages = _parse_command(command)
             await _load_catalog_refs(stages, catalog)
+            max_chars = (await output_max_chars() or None) if output_max_chars is not None else None
             return await asyncio.to_thread(
                 _execute_reader,
                 stages,
                 catalog,
                 threshold_tokens,
                 count_tokens,
+                max_chars,
             )
         except (RefExecError, MatchBudgetExceeded) as exc:
             return f'Error: {exc}' if not str(exc).startswith('Error:') else str(exc)

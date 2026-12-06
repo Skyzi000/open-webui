@@ -77,7 +77,7 @@ def _install_provider_sink_harness(monkeypatch, model_infos, config_values=None)
             'messages': copy.deepcopy(form_data.get('messages')),
         }
         if form_data.get('stream'):
-            # chat.py's arena streaming wrapper reads body_iterator.
+            # chat.py's router streaming wrapper reads body_iterator.
             async def chunks():
                 yield b'data: [DONE]\n\n'
 
@@ -539,6 +539,7 @@ def test_rag_context_joins_latest_user_before_trailing_system(monkeypatch):
                 {'role': 'system', 'content': 'turn note'},
             ],
             [{'source': {'id': 'doc'}, 'document': ['fact'], 'metadata': [{}]}],
+            {},
             'hi',
         )
     )
@@ -832,47 +833,65 @@ def test_single_model_fanout_fallback_does_not_rewrite_message_ids(monkeypatch):
 
     primary = captured['m1']
     assert primary['model'] == 'fallback-model'
+    assert primary['ctx_model_id'] == 'fallback-model'
     assert primary['system_prompt'] == 'custom policy'
     assert primary['params']['compact_token_threshold'] == 4321
-    assert columns == [{'model_id': 'custom-model', 'message_id': 'm1'}]
+    assert [(column['model_id'], column['message_id']) for column in columns] == [('custom-model', 'm1')]
 
 
-def test_fallback_arena_routes_selected_target_with_custom_params(monkeypatch):
+def test_new_router_chat_answers_and_titles_with_the_selected_model(monkeypatch):
     models_map = {
-        'custom-model': {
-            'id': 'custom-model',
-            'owned_by': 'openai',
-            'info': {'meta': {'capabilities': {'usage': True}}},
-        },
-        'fallback-model': {
-            'id': 'fallback-model',
-            'owned_by': 'arena',
-            'info': {'meta': {'model_ids': ['target-model']}},
-        },
+        'router-model': {'id': 'router-model', 'owned_by': 'router', 'info': {}},
         'target-model': {'id': 'target-model', 'owned_by': 'openai', 'info': {}},
     }
     model_infos = {
-        'custom-model': _EntryModelInfo(
-            {'stream_response': True, 'compact_token_threshold': 777}, base_model_id='missing-base'
-        ),
-        'fallback-model': _EntryModelInfo({}),
-        'target-model': _EntryModelInfo({'compact_token_threshold': 888}),
+        'router-model': _EntryModelInfo({'system': 'router policy'}),
+        'target-model': _EntryModelInfo({'system': 'target policy'}),
     }
-    captured, request, user, seen_keys = _install_provider_sink_harness(monkeypatch, model_infos)
+    captured, request, user, _seen_keys = _install_provider_sink_harness(monkeypatch, model_infos)
     request.app.state.MODELS = models_map
+    titled = []
+    title_done = asyncio.Event()
 
-    _run_chat_completion(
-        request,
-        user,
-        _base_form_data('custom-model', [{'model_id': 'custom-model', 'message_id': 'm1'}]),
-    )
+    async def resolve_router_model(_model_id, _form_data, _user):
+        return 'target-model', None
 
-    primary = captured['m1']
-    assert primary['model'] == 'target-model'
-    assert primary['params']['compact_token_threshold'] == 777
-    # The arena wrapper (the fallback routing target) is what the response
-    # context sees — not the pre-swap custom model object.
-    assert primary['ctx_model_id'] == 'fallback-model'
+    async def generate_title(ctx):
+        titled.append((ctx['form_data']['model'], ctx['tasks']))
+        title_done.set()
+
+    async def no_emitter(_metadata):
+        return None, None
+
+    async def insert_new_chat(chat_id, *_args, **_kwargs):
+        return SimpleNamespace(id=chat_id)
+
+    monkeypatch.setattr(main.Chats, 'insert_new_chat', insert_new_chat)
+    monkeypatch.setattr(middleware, 'resolve_router_model', resolve_router_model)
+    monkeypatch.setattr(main, 'build_chat_response_context', middleware.build_chat_response_context)
+    monkeypatch.setattr(main, 'background_tasks_handler', generate_title)
+    monkeypatch.setattr(middleware, 'get_event_emitter_and_caller', no_emitter)
+
+    async def run():
+        await main.chat_completion(
+            request,
+            _base_form_data(
+                'router-model',
+                [{'model_id': 'router-model', 'message_id': 'm1'}],
+                chat_id=None,
+                parent_id=None,
+                user_message={'id': 'u1', 'role': 'user', 'content': 'hi'},
+                background_tasks={'title_generation': True},
+            ),
+            user,
+        )
+        await asyncio.wait_for(title_done.wait(), 5)
+
+    asyncio.run(run())
+
+    assert captured['m1']['model'] == 'target-model'
+    assert captured['m1']['system_prompt'] == 'target policy'
+    assert titled == [('target-model', {'title_generation': True})]
 
 
 def test_chat_merge_keeps_state_authority_except_per_call_params(monkeypatch):
@@ -1225,11 +1244,12 @@ def test_responses_payload_keeps_every_system_message():
             ],
         }
     )
-    assert payload['instructions'] == 'primary'
+    assert 'instructions' not in payload
     assert [(item['role'], item['content'][0]['text']) for item in payload['input']] == [
-        ('system', 'second'),
+        ('developer', 'primary'),
+        ('developer', 'second'),
         ('user', 'old'),
-        ('system', 'turn note'),
+        ('developer', 'turn note'),
         ('user', 'hi'),
     ]
 
