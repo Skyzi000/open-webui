@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolveTerminalTarget } from '$lib/apis/terminal';
 	import type { TerminalContext } from '$lib/types';
 	import { resolveLocalizedFunction } from '$lib/utils/localizedContent';
 	import { functions as localizedFunctions } from '$lib/stores';
@@ -17,6 +18,7 @@
 	dayjs.extend(relativeTime);
 
 	import { onMount, tick, getContext, createEventDispatcher } from 'svelte';
+	import type { Writable } from 'svelte/store';
 
 	import { createPicker, getAuthToken } from '$lib/utils/google-drive-picker';
 	import { pickAndDownloadFile } from '$lib/utils/onedrive-file-picker';
@@ -28,23 +30,20 @@
 		type Model,
 		mobile,
 		settings,
-		models,
 		config,
-		showCallOverlay,
+		voiceCall,
 		tools,
 		skills,
-		terminalSkills,
-		toolServers,
 		terminalServers,
 		user as _user,
 		showTabs,
 		showSettings,
 		showFileNavDir,
-		selectedTerminalId,
 		TTSWorker,
-		temporaryChatEnabled,
-		sideChatRequest,
-		visibleControls
+		chatTabRequest,
+		visibleControls,
+		imageModels,
+		videoModels
 	} from '$lib/stores';
 
 	import {
@@ -73,7 +72,12 @@
 		type ContextUsageSnapshot
 	} from '$lib/utils/contextUsage';
 	import { uploadFile } from '$lib/apis/files';
-	import { filesystemFile, getCwd, uploadNewFileToTerminal } from '$lib/apis/terminal';
+	import {
+		filesystemFile,
+		getCwd,
+		templatesApi,
+		uploadNewFileToTerminal
+	} from '$lib/apis/terminal';
 	import { isSavedChatId } from '$lib/utils/chatId';
 	import { generateAutoCompletion } from '$lib/apis';
 	import { deleteFileById } from '$lib/apis/files';
@@ -106,6 +110,7 @@
 	import XMark from '../icons/XMark.svelte';
 	import GlobeAlt from '../icons/GlobeAlt.svelte';
 	import Photo from '../icons/Photo.svelte';
+	import VideoCamera from '../icons/VideoCamera.svelte';
 	import Wrench from '../icons/Wrench.svelte';
 	import ArrowUpLeft from '../icons/ArrowUpLeft.svelte';
 	import Cube from '../icons/Cube.svelte';
@@ -132,8 +137,13 @@
 	import Expand from '../icons/Expand.svelte';
 	import QueuedMessageItem from './MessageInput/QueuedMessageItem.svelte';
 	import TaskList from './Messages/ResponseMessage/TaskList.svelte';
+	import { getChatContext } from '$lib/components/chat/context';
+
+	const { models, temporary, getCurrentDirectory } = getChatContext();
 
 	const i18n: any = getContext('i18n');
+	export let selectedTerminalId: Pick<Writable<string | null>, 'subscribe' | 'set'>;
+	export let terminalSkills: Writable<any[]>;
 
 	type AskUserPrompt = {
 		id?: string;
@@ -163,9 +173,7 @@
 	export let chatId = '';
 	export let inputId = 'chat-input';
 	export let messagesContainerId = 'messages-container';
-	export let temporary: boolean | undefined = undefined;
 	export let onTemporaryChange: ((value: boolean) => void) | null = null;
-	$: isTemporary = temporary ?? $temporaryChatEnabled;
 	export let terminalContext: TerminalContext | null = null;
 	export let terminalSelectionEnabled = true;
 	export let contextUsage: ContextUsageSnapshot | null = null;
@@ -224,7 +232,7 @@
 		$config?.features?.enable_comments &&
 		$_user &&
 		isSavedChatId(chatId) &&
-		!isTemporary
+		!$temporary
 	);
 	export const openComments = () => {
 		if (canComments) showTabs.set('comments');
@@ -251,6 +259,9 @@
 	export let selectedFilterIds: string[] = [];
 
 	export let imageGenerationEnabled = false;
+	export let selectedImageModelId = '';
+	export let videoGenerationEnabled = false;
+	export let selectedVideoModelId = '';
 	export let webSearchEnabled = false;
 	export let codeInterpreterEnabled = false;
 	export let toolApprovalMode = 'full';
@@ -273,14 +284,16 @@
 			cancelAnimationFrame(frame);
 			frame = requestAnimationFrame(() => {
 				const labels = controls.querySelectorAll<HTMLElement>('[data-input-label]');
-				const terminalControls = controls.querySelector<HTMLElement>('[data-terminal-controls]');
+				const directoryControl = controls.querySelector<HTMLElement>(
+					'[data-working-directory-control]'
+				);
 				// Measure all labels together so separate controls cannot compete for the same space.
 				for (const label of labels) label.style.display = '';
-				if (terminalControls) terminalControls.style.display = '';
-				terminalControlsInMenu = !!terminalControls && controls.scrollWidth > controls.clientWidth;
-				if (terminalControls && terminalControlsInMenu) terminalControls.style.display = 'none';
-				if (controls.scrollWidth > controls.clientWidth) {
+				if (directoryControl) directoryControl.style.display = '';
+				terminalControlsInMenu = controls.scrollWidth > controls.clientWidth;
+				if (terminalControlsInMenu) {
 					for (const label of labels) label.style.display = 'none';
+					if (directoryControl) directoryControl.style.display = 'none';
 				}
 			});
 		};
@@ -348,6 +361,9 @@
 		selectedSkillIds,
 		selectedFilterIds,
 		imageGenerationEnabled,
+		selectedImageModelId,
+		videoGenerationEnabled,
+		selectedVideoModelId,
 		webSearchEnabled,
 		codeInterpreterEnabled
 	};
@@ -525,7 +541,7 @@
 
 	export const setText = (text: string = '') => {
 		chatInputElement?.setText(text);
-		if (!$showCallOverlay) {
+		if (!$mobile && !$voiceCall) {
 			focus();
 		}
 	};
@@ -616,28 +632,8 @@
 		chatInputElement?.replaceCommandWithText(text);
 	};
 
-	const temporaryHandler = async () => {
-		if (!canToggleTemporary) return;
-		if (onTemporaryChange) {
-			onTemporaryChange(!isTemporary);
-			return;
-		}
-
-		if (($settings?.temporaryChatByDefault ?? false) && isTemporary) {
-			await temporaryChatEnabled.set(null);
-		} else {
-			await temporaryChatEnabled.set(!isTemporary);
-		}
-
-		if (location.pathname !== '/' && !location.pathname.startsWith('/folders/')) {
-			await goto('/');
-		}
-
-		if (isTemporary) {
-			window.history.replaceState(window.history.state, '', '?temporary-chat=true');
-		} else {
-			window.history.replaceState(window.history.state, '', location.pathname);
-		}
+	const temporaryHandler = () => {
+		if (canToggleTemporary) onTemporaryChange?.(!$temporary);
 	};
 
 	const createSkillHandler = async () => {
@@ -833,6 +829,7 @@
 		| 'file_upload'
 		| 'web_search'
 		| 'image_generation'
+		| 'video_generation'
 		| 'code_interpreter'
 		| 'terminal'
 		| 'builtin_tools';
@@ -861,7 +858,7 @@
 
 	let fileUploadEnabled: boolean = true;
 	$: fileUploadEnabled =
-		(getFilesystemUploadTerminal($selectedTerminalId, $terminalServers, $settings) ||
+		(getFilesystemUploadTerminal($selectedTerminalId, $terminalServers) ||
 			fileUploadCapableModels.length === selectedModelIds.length) &&
 		($_user?.role === 'admin' || $_user?.permissions?.chat?.file_upload);
 
@@ -879,6 +876,13 @@
 		modelCapabilitiesById
 	);
 
+	let videoGenerationCapableModels = [];
+	$: videoGenerationCapableModels = getCapableModelIds(
+		selectedModelIds,
+		'video_generation',
+		modelCapabilitiesById
+	);
+
 	let codeInterpreterCapableModels = [];
 	$: codeInterpreterCapableModels = getCapableModelIds(
 		selectedModelIds,
@@ -886,16 +890,19 @@
 		modelCapabilitiesById
 	);
 
-	$: hasDirectToolServerAccess =
-		$config?.features?.enable_direct_integrations &&
-		($_user?.role === 'admin' || ($_user?.permissions?.features?.direct_tool_servers ?? true));
-	$: showTerminalSelector =
-		terminalSelectionEnabled &&
+	// With no terminal yet, the menu still shows when the user may create one: it holds New terminal.
+	let canCreateTerminal = false;
+	$: if (
 		$config?.features?.enable_tool_servers &&
-		(($terminalServers ?? []).some((t) => t.id) ||
-			(hasDirectToolServerAccess &&
-				(($terminalServers ?? []).some((t) => !t.id) ||
-					($settings?.terminalServers ?? []).some((s) => s.url))));
+		$terminalServers &&
+		!$terminalServers.some((t) => t.id)
+	)
+		templatesApi('/connections')
+			.then((rows) => (canCreateTerminal = rows.length > 0))
+			.catch(() => (canCreateTerminal = false));
+	$: showTerminalSelector =
+		$config?.features?.enable_tool_servers &&
+		(($terminalServers ?? []).some((t) => t.id) || canCreateTerminal);
 
 	let canCreateSkill: boolean = false;
 	$: canCreateSkill = selectedModelIds.every(
@@ -912,7 +919,7 @@
 	$: showInputSelections = $settings?.showInputSelections ?? false;
 
 	let showToolsButton = false;
-	$: showToolsButton = ($tools ?? []).length > 0 || ($toolServers ?? []).length > 0;
+	$: showToolsButton = ($tools ?? []).length > 0;
 
 	let showSkillsButton = false;
 	$: showSkillsButton =
@@ -930,6 +937,12 @@
 		selectedModelIds.length === imageGenerationCapableModels.length &&
 		$config?.features?.enable_image_generation &&
 		($_user.role === 'admin' || $_user?.permissions?.features?.image_generation);
+
+	let showVideoGenerationButton = false;
+	$: showVideoGenerationButton =
+		selectedModelIds.length === videoGenerationCapableModels.length &&
+		$config?.features?.enable_video_generation &&
+		($_user.role === 'admin' || $_user?.permissions?.features?.video_generation);
 
 	let showCodeInterpreterButton = false;
 	$: showCodeInterpreterButton =
@@ -949,6 +962,8 @@
 	$: if (webSearchCapableModels.length < selectedModelIds.length) webSearchEnabled = false;
 	$: if (imageGenerationCapableModels.length < selectedModelIds.length)
 		imageGenerationEnabled = false;
+	$: if (videoGenerationCapableModels.length < selectedModelIds.length)
+		videoGenerationEnabled = false;
 	$: if (codeInterpreterCapableModels.length < selectedModelIds.length)
 		codeInterpreterEnabled = false;
 	$: {
@@ -1011,19 +1026,12 @@
 
 	const getFilesystemUploadTerminal = (
 		selectedId = $selectedTerminalId,
-		servers: any[] | null = $terminalServers,
-		settingsValue: any = $settings
+		servers: any[] | null = $terminalServers
 	) => {
 		if (!selectedId) return null;
-
-		const systemTerminal = (servers ?? []).find(
-			(t: any) => t.id && t.id === selectedId && t.config?.chat_uploads === 'filesystem'
-		);
-		if (systemTerminal) return systemTerminal;
-
 		return (
-			(settingsValue?.terminalServers ?? []).find(
-				(t: any) => t.url === selectedId && t.enabled && t.config?.chat_uploads === 'filesystem'
+			(servers ?? []).find(
+				(t: any) => t.id && t.id === selectedId && t.config?.chat_uploads === 'filesystem'
 			) ?? null
 		);
 	};
@@ -1033,25 +1041,27 @@
 		fileItem.error = '';
 		files = files;
 		try {
-			const terminal = getFilesystemUploadTerminal(fileItem.terminal_id);
+			const server = getFilesystemUploadTerminal(fileItem.terminal_id);
+			const terminal = server
+				? resolveTerminalTarget(fileItem.terminal_id, $terminalServers ?? [], localStorage.token, {
+						chatId: sessionId,
+						modelId: selectedModels[0] ?? null
+					})
+				: null;
 			if (!terminal) throw new Error('The attached file’s terminal is unavailable.');
 			if (fileItem.session_id && fileItem.session_id !== sessionId)
 				throw new Error('Attached files must belong to this chat.');
-			if (terminal.contexts?.chat?.context_id === 'chat_id' && !isSavedChatId(sessionId))
+			if (server.scope === 'chat' && !isSavedChatId(sessionId))
 				throw new Error('A saved chat is required for this terminal');
 
 			const cwd =
+				getCurrentDirectory?.(fileItem.terminal_id) ||
 				(terminalContext?.terminalId === fileItem.terminal_id
 					? terminalContext?.currentDirectory
-					: null) || (await getCwd(terminal.url, terminal.key, sessionId || undefined))?.cwd;
+					: null) ||
+				(await getCwd(terminal))?.cwd;
 			if (!cwd) throw new Error($i18n.t('Could not determine the upload folder.'));
-			const uploadedFile = await uploadNewFileToTerminal(
-				terminal.url,
-				terminal.key,
-				cwd,
-				fileItem.file,
-				sessionId || undefined
-			);
+			const uploadedFile = await uploadNewFileToTerminal(terminal, cwd, fileItem.file);
 			if (!uploadedFile) throw new Error($i18n.t('Failed to upload file.'));
 
 			fileItem.status = 'uploaded';
@@ -1132,7 +1142,7 @@
 			fileItem.file = file;
 			fileItem.terminal_id = $selectedTerminalId;
 			fileItem.session_id = chatId || null;
-			if (!chatId && filesystemUploadTerminal.contexts?.chat?.context_id === 'chat_id') {
+			if (!chatId && filesystemUploadTerminal.scope === 'chat') {
 				fileItem.status = 'pending';
 				files = files;
 				return;
@@ -1145,7 +1155,7 @@
 			return;
 		}
 
-		if (!isTemporary) {
+		if (!$temporary) {
 			try {
 				// If the file is an audio file, provide the language for STT.
 				let metadata = null;
@@ -1321,7 +1331,7 @@
 					// Compress the image if settings or config require it
 					imageUrl = await compressImageHandler(imageUrl, $settings, $config);
 
-					if (isTemporary) {
+					if ($temporary) {
 						files = [
 							...files,
 							{
@@ -1365,6 +1375,8 @@
 
 	const isAttachmentDrop = (event: DragEvent) => {
 		if (!(event.target instanceof Element)) return false;
+		// Areas with their own file drop, like a folder's Knowledge list, keep what lands on them.
+		if (event.target.closest('[data-file-drop-target]')) return false;
 		const composer = event.target.closest('[data-composer-id]');
 		if (composer) return composer.getAttribute('data-composer-id') === inputId;
 		// Files can land anywhere in this chat's dropzone. Sidebar items still target
@@ -1600,7 +1612,10 @@
 			{
 				char: '@',
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					modelId: () => selectedModels[0] ?? null,
 					i18n,
+					selectedTerminalId,
+					terminalSkills,
 					fileUploadEnabled: () => fileUploadEnabled,
 					onSelect: (e) => {
 						const { type, data } = e;
@@ -1696,7 +1711,10 @@
 						.run();
 				},
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					modelId: () => selectedModels[0] ?? null,
 					i18n,
+					selectedTerminalId,
+					terminalSkills,
 					canCompact: () => !!history?.currentId && contextCompactionEnabled,
 					compactDisabled: () => isActive,
 					canStatus: () => !!history?.currentId,
@@ -1704,21 +1722,21 @@
 					canSide: () => canSide,
 					canFork: () =>
 						!!history?.currentId &&
-						!isTemporary &&
+						!$temporary &&
 						($_user?.role === 'admin' || ($_user?.permissions?.chat?.import ?? true)),
 					forkDisabled: () => isActive,
 					canTemporary: () => canToggleTemporary,
 					hasChatContent: hasChatContent,
 					canCreateSkill: () => canCreateSkill,
-					temporaryEnabled: () => isTemporary === true,
+					temporaryEnabled: () => $temporary === true,
 					contextUsage: () => contextUsage,
 					onCompact: compactHandler,
 					onStatus: statusHandler,
 					onComments: openComments,
 					onSide: () => {
 						if (!canSide) return;
-						sideChatRequest.set({ parentId: chatId, prompt: '' });
-						showTabs.set('side');
+						chatTabRequest.set({ parentChatId: chatId, prompt: '' });
+						showTabs.set('chat');
 					},
 					onFork: forkHandler,
 					onModel: () => modelSelector?.open(),
@@ -1763,7 +1781,10 @@
 			{
 				char: '#',
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					modelId: () => selectedModels[0] ?? null,
 					i18n,
+					selectedTerminalId,
+					terminalSkills,
 					fileUploadEnabled: () => fileUploadEnabled,
 					onSelect: (e) => {
 						const { type, data } = e;
@@ -1802,7 +1823,10 @@
 			{
 				char: '$',
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					modelId: () => selectedModels[0] ?? null,
 					i18n,
+					selectedTerminalId,
+					terminalSkills,
 					onSelect: (e) => {
 						focus({ preventScroll: true });
 					},
@@ -1824,7 +1848,10 @@
 					editor.chain().focus().deleteRange(range).insertContent(emoji).run();
 				},
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					modelId: () => selectedModels[0] ?? null,
 					i18n,
+					selectedTerminalId,
+					terminalSkills,
 					onSelect: (e) => {
 						focus({ preventScroll: true });
 					},
@@ -1837,7 +1864,7 @@
 		loaded = true;
 
 		window.setTimeout(() => {
-			if (!$showCallOverlay) {
+			if (!$mobile && !$voiceCall) {
 				const chatInput = document.getElementById(inputId);
 				chatInput?.focus();
 			}
@@ -1903,7 +1930,7 @@
 	onConnect={(id) =>
 		oauthRedirectHandler({ id, serverId: id.split(':').at(-1), authType: 'mcp' }, chatInputDraft)}
 />
-<SkillsModal bind:show={showSkills} {selectedSkillIds} />
+<SkillsModal bind:show={showSkills} {selectedSkillIds} {terminalSkills} />
 
 <InputVariablesModal
 	bind:show={showInputVariablesModal}
@@ -2059,7 +2086,7 @@
 								: `${inputId}-generate-message-pair-button`}
 							type="button"
 							aria-label={$i18n.t('Generate message pair')}
-							class="hidden"
+							class="hidden generate-message-pair-button"
 							on:click={() => createMessagePair(prompt)}
 						/>
 
@@ -2190,12 +2217,12 @@
 						<div
 							id={inputId === 'chat-input' ? 'message-input-container' : `${inputId}-wrapper`}
 							data-composer-id={inputId}
-							class="flex-1 flex flex-col relative w-full shadow-lg rounded-3xl border {isTemporary
-								? 'border-dashed border-gray-100 dark:border-gray-800 hover:border-gray-200 focus-within:border-gray-200 hover:dark:border-gray-700 focus-within:dark:border-gray-700'
-								: ' border-gray-100/50 dark:border-gray-850/50 hover:border-gray-200 focus-within:border-gray-100 hover:dark:border-gray-800 focus-within:dark:border-gray-800'} {($settings?.highContrastMode ??
+							class="flex-1 flex flex-col relative w-full shadow-[0_6px_24px_-4px_rgba(0,0,0,0.1)] rounded-3xl border {$temporary
+								? 'border-dashed border-gray-300/70 dark:border-gray-700/70'
+								: ' border-gray-200/60 dark:border-gray-800/40'} {($settings?.highContrastMode ??
 							false)
 								? 'focus-within:outline focus-within:outline-2 focus-within:-outline-offset-2 focus-within:outline-blue-500 [&_.ProseMirror:focus-visible]:outline-none!'
-								: ''}  transition px-0.5 bg-white/5 dark:bg-gray-500/5 backdrop-blur-sm dark:text-gray-100"
+								: ''}  transition px-0.5 bg-white/80 dark:bg-[oklch(0.24_0_0)]/90 backdrop-blur-md dark:text-gray-100"
 							dir={$settings?.chatDirection ?? 'auto'}
 						>
 							{#if atSelectedModel !== undefined}
@@ -2532,6 +2559,7 @@
 
 															webSearchEnabled = false;
 															imageGenerationEnabled = false;
+															videoGenerationEnabled = false;
 															codeInterpreterEnabled = false;
 														}
 													}}
@@ -2584,12 +2612,12 @@
 										bind:show={showInputMenu}
 										bind:tab={inputMenuTab}
 										closeOnOutsideClick={inputMenuCloseOnOutsideClick}
+										{chatId}
 										bind:files
 										selectedModels={selectedModelIds}
 										fileUploadCapableModels={getFilesystemUploadTerminal(
 											$selectedTerminalId,
-											$terminalServers,
-											$settings
+											$terminalServers
 										)
 											? selectedModelIds
 											: fileUploadCapableModels}
@@ -2657,27 +2685,43 @@
 
 										<svelte:fragment slot="terminal">
 											{#if showTerminalSelector && terminalControlsInMenu}
-												<TerminalMenu inMenu {chatId} bind:terminalContext disabled={generating} />
-												<div class="h-px mx-1 my-1 bg-gray-100 dark:bg-gray-800"></div>
+												<TerminalMenu
+													{selectedTerminalId}
+													modelId={selectedModels[0] ?? null}
+													inMenu
+													bind:tab={inputMenuTab}
+													{chatId}
+													bind:terminalContext
+													disabled={isActive || !terminalSelectionEnabled}
+												/>
+												{#if inputMenuTab === ''}
+													<div class="h-px mx-1 my-1 bg-gray-100 dark:bg-gray-800"></div>
+												{/if}
 											{/if}
 										</svelte:fragment>
 
 										<!-- Retired menu label: keep its translation. {$i18n.t('Integrations')} -->
 										<svelte:fragment slot="integrations">
-											{#if showWebSearchButton || showImageGenerationButton || showCodeInterpreterButton || showToolsButton || showSkillsButton || (toggleFilters && toggleFilters.length > 0)}
+											{#if showWebSearchButton || showImageGenerationButton || showVideoGenerationButton || showCodeInterpreterButton || showToolsButton || showSkillsButton || (toggleFilters && toggleFilters.length > 0)}
 												<IntegrationsMenu
+													{selectedTerminalId}
+													{terminalSkills}
 													bind:show={showInputMenu}
 													bind:tab={inputMenuTab}
 													selectedModels={selectedModelIds}
 													{toggleFilters}
 													{showWebSearchButton}
 													{showImageGenerationButton}
+													{showVideoGenerationButton}
 													{showCodeInterpreterButton}
 													bind:selectedToolIds
 													bind:selectedSkillIds
 													bind:selectedFilterIds
 													bind:webSearchEnabled
 													bind:imageGenerationEnabled
+													bind:selectedImageModelId
+													bind:videoGenerationEnabled
+													bind:selectedVideoModelId
 													bind:codeInterpreterEnabled
 													oauthRedirectHandler={(tool: {
 														id: string;
@@ -2879,7 +2923,11 @@
 										{/if}
 
 										{#if showInputSelections && imageGenerationEnabled && showImageGenerationButton && $visibleControls['chat.selected_image_generation']}
-											<Tooltip content={$i18n.t('Image')} placement="top">
+											<Tooltip
+												content={$imageModels?.find((model) => model.id === selectedImageModelId)
+													?.name ?? $i18n.t('Image')}
+												placement="top"
+											>
 												<button
 													aria-label={$i18n.t('Image')}
 													aria-pressed={imageGenerationEnabled}
@@ -2891,6 +2939,27 @@
 														: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
 												>
 													<Photo className="size-4" strokeWidth="1.75" />
+												</button>
+											</Tooltip>
+										{/if}
+
+										{#if showInputSelections && videoGenerationEnabled && showVideoGenerationButton && $visibleControls['chat.selected_video_generation']}
+											<Tooltip
+												content={$videoModels?.find((model) => model.id === selectedVideoModelId)
+													?.name ?? $i18n.t('Video')}
+												placement="top"
+											>
+												<button
+													aria-label={$i18n.t('Video')}
+													aria-pressed={videoGenerationEnabled}
+													on:click|preventDefault={() =>
+														(videoGenerationEnabled = !videoGenerationEnabled)}
+													type="button"
+													class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {videoGenerationEnabled
+														? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-700/10 border border-sky-200/40 dark:border-sky-500/20'
+														: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
+												>
+													<VideoCamera className="size-4" strokeWidth="1.75" />
 												</button>
 											</Tooltip>
 										{/if}
@@ -2921,10 +2990,12 @@
 										{#if showTerminalSelector}
 											<div data-terminal-controls class="flex items-center gap-1.5 shrink-0">
 												<TerminalMenu
+													{selectedTerminalId}
+													modelId={selectedModels[0] ?? null}
 													bind:show={showTerminalMenu}
 													{chatId}
 													bind:terminalContext
-													disabled={generating}
+													disabled={isActive || !terminalSelectionEnabled}
 												/>
 											</div>
 										{/if}
@@ -3049,7 +3120,7 @@
 														type="button"
 														on:click={async () => {
 															if (callActive) {
-																showCallOverlay.set(true);
+																voiceCall.set(true);
 																showTabs.set('voice');
 																return;
 															}
@@ -3060,7 +3131,7 @@
 															}
 
 															if ($config?.audio?.realtime?.enabled) {
-																showCallOverlay.set(true);
+																voiceCall.set(true);
 																showTabs.set(true);
 																return;
 															}
@@ -3092,7 +3163,7 @@
 																	}
 																}
 
-																showCallOverlay.set(true);
+																voiceCall.set(true);
 																showTabs.set(true);
 															} catch (err) {
 																// If the user denies the permission or an error occurs, show an error message

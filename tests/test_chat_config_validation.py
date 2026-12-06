@@ -126,14 +126,7 @@ def test_chat_config_reports_invalid_regex_line():
     assert 'Invalid transient message regex on line 3' in str(response.json())
 
 
-def test_direct_manual_compact_preserves_websocket_metadata(monkeypatch):
-    chat = SimpleNamespace(
-        id='chat-1',
-        current_message_id='assistant-1',
-        chat={},
-    )
-    captured = {}
-
+def _manual_compact_harness(monkeypatch, chat, messages, compact=None):
     async def get_chat(*_args, **_kwargs):
         return chat
 
@@ -141,36 +134,77 @@ def test_direct_manual_compact_preserves_websocket_metadata(monkeypatch):
         return False
 
     async def get_messages(_chat_id):
-        return {}
-
-    async def compact(request, *_args, **_kwargs):
-        captured.update(request.state.metadata)
-        return {'ok': True, 'compacted': False}
+        return messages
 
     monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
     monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
     monkeypatch.setattr(chats_router, 'has_active_tasks', no_active_tasks)
-    monkeypatch.setattr(chats_router, 'compact_chat_branch', compact)
-
-    request = SimpleNamespace(
+    if compact is not None:
+        monkeypatch.setattr(chats_router, 'compact_chat_branch', compact)
+    return SimpleNamespace(
         state=SimpleNamespace(),
         app=SimpleNamespace(state=SimpleNamespace(MODELS={'server-model': {'id': 'server-model'}}, redis=None)),
     )
-    form = CompactChatForm(
-        model='direct-model',
-        model_item={'id': 'direct-model', 'direct': True},
-        session_id='socket-1',
-    )
+
+
+def test_manual_compact_reaches_the_users_own_tether_model(monkeypatch):
+    openai_router = importlib.import_module('open_webui.routers.openai')
+    chat = SimpleNamespace(id='chat-1', current_message_id='assistant-1', chat={})
+    tether_model = {'id': 'tether-model', 'owner_id': 'user-1'}
+    captured = {}
+
+    async def get_tether_model(_request, _user, model_id):
+        return tether_model if model_id == 'tether-model' else None
+
+    async def compact(_request, _user, _chat, model_id, models):
+        captured['model'] = models.get(model_id)
+        return {'ok': True, 'compacted': False}
+
+    request = _manual_compact_harness(monkeypatch, chat, {}, compact)
+    monkeypatch.setattr(openai_router, 'get_tether_model', get_tether_model)
     user = SimpleNamespace(id='user-1', role='user')
 
-    asyncio.run(chats_router.compact_chat_by_id(request, 'chat-1', form, user, None))
+    asyncio.run(chats_router.compact_chat_by_id(request, 'chat-1', CompactChatForm(model='tether-model'), user, None))
 
-    assert captured == {
-        'user_id': 'user-1',
-        'session_id': 'socket-1',
-        'chat_id': 'chat-1',
-        'message_id': 'assistant-1',
+    assert captured['model'] is tether_model
+
+
+def test_manual_compact_keeps_the_summary_off_an_empty_failed_reply(monkeypatch):
+    compaction = importlib.import_module('open_webui.utils.context_compaction')
+    messages = {
+        'u1': {'id': 'u1', 'parentId': None, 'role': 'user', 'content': 'find evidence'},
+        'a1': {'id': 'a1', 'parentId': 'u1', 'role': 'assistant', 'content': 'answer', 'model': 'server-model'},
+        'u2': {'id': 'u2', 'parentId': 'a1', 'role': 'user', 'content': 'continue'},
+        'a2': {'id': 'a2', 'parentId': 'u2', 'role': 'assistant', 'content': '', 'error': {'content': 'failed'}},
     }
+    chat = SimpleNamespace(id='chat-1', current_message_id='a2', chat={})
+    saved = []
+
+    async def load_config():
+        return {'enable': True, 'prompt_template': '', 'transient_patterns': ()}
+
+    async def get_messages(_chat_id):
+        return messages
+
+    async def generate_summary(*_args, **_kwargs):
+        return 'summary'
+
+    async def save(chat_id, message_id, summary, **_kwargs):
+        saved.append((chat_id, message_id, summary))
+        return True
+
+    request = _manual_compact_harness(monkeypatch, chat, messages)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(compaction.Chats, 'get_messages_map_by_chat_id', get_messages)
+    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+    monkeypatch.setattr(compaction.ChatMessages, 'update_context_summary', save)
+    monkeypatch.setattr(chats_router, 'BYPASS_MODEL_ACCESS_CONTROL', True)
+    user = SimpleNamespace(id='user-1', role='user')
+
+    result = asyncio.run(chats_router.compact_chat_by_id(request, 'chat-1', CompactChatForm(), user, None))
+
+    assert result['compacted'] is True
+    assert saved == [('chat-1', 'u2', 'summary')]
 
 
 def test_get_chat_config_normalizes_externalized_refs_threshold(monkeypatch):

@@ -1360,13 +1360,7 @@ export const updateChatParams = async (
 	return res.json();
 };
 
-export const compactChatById = async (
-	token: string,
-	id: string,
-	model?: string | null,
-	modelItem?: object | null,
-	sessionId?: string | null
-) => {
+export const compactChatById = async (token: string, id: string, model?: string | null) => {
 	let error = null;
 
 	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/compact`, {
@@ -1376,11 +1370,7 @@ export const compactChatById = async (
 			'Content-Type': 'application/json',
 			...(token && { authorization: `Bearer ${token}` })
 		},
-		body: JSON.stringify({
-			model,
-			...(modelItem ? { model_item: modelItem } : {}),
-			...(sessionId ? { session_id: sessionId } : {})
-		})
+		body: JSON.stringify({ model })
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();
@@ -1560,6 +1550,44 @@ export const addTagById = async (token: string, id: string, tagName: string) => 
 		})
 		.catch((err) => {
 			error = err.detail;
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+export const updateTagColorById = async (
+	token: string,
+	id: string,
+	tagName: string,
+	color: string
+) => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/tags`, {
+		method: 'PATCH',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		},
+		body: JSON.stringify({
+			name: tagName,
+			color
+		})
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = getErrorDetail(err);
+
 			console.error(err);
 			return null;
 		});

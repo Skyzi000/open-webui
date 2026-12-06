@@ -27,6 +27,7 @@ from open_webui.utils.misc import (
     convert_output_to_messages,
     get_content_from_message,
     get_message_list,
+    is_empty_reply,
 )
 from open_webui.utils.payload import apply_params_to_form_data
 from open_webui.utils.task import (
@@ -1054,7 +1055,6 @@ async def _generate_checkpoint(
         previous_summary_meta=state.get('previous_summary_meta'),
         externalized_refs_enable=_tool_refs_active(state, config),
         externalized_refs_token_threshold=config.get('externalized_refs_token_threshold', 10000),
-        message_id=metadata.get('message_id'),
         prefix_body=prefix_body,
     )
     return summary, summary_meta, checkpoint_history, checkpoint_message_id
@@ -1720,7 +1720,6 @@ async def compact_transient_provider_payload(
                                 externalized_refs_token_threshold=config.get(
                                     'externalized_refs_token_threshold', 10000
                                 ),
-                                message_id=metadata.get('message_id'),
                                 prefix_body=prefix_body,
                             ),
                             metadata,
@@ -1765,7 +1764,6 @@ async def compact_transient_provider_payload(
                 previous_summary_meta=state.get('previous_summary_meta'),
                 externalized_refs_enable=_tool_refs_active(state, config),
                 externalized_refs_token_threshold=config.get('externalized_refs_token_threshold', 10000),
-                message_id=metadata.get('message_id'),
                 prefix_body=prefix_body,
             )
             history, position, summary_meta = await _nested_checkpoint_history(
@@ -1904,7 +1902,6 @@ async def compact_transient_provider_payload(
                 previous_summary_meta=state.get('previous_summary_meta'),
                 externalized_refs_enable=_tool_refs_active(state, config),
                 externalized_refs_token_threshold=config.get('externalized_refs_token_threshold', 10000),
-                message_id=metadata.get('message_id'),
                 prefix_body=await _summary_prefix(state, body, [*system_messages, *working[:candidate_boundary]]),
             )
             # The held identity must track the candidate actually returned to
@@ -1987,6 +1984,12 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
     if not messages_map:
         messages_map = history.get('messages') or {}
 
+    # A summary on an empty reply would be left out of the next request along with the reply.
+    while current_id and is_empty_reply(messages_map.get(current_id) or {}):
+        current_id = messages_map[current_id].get('parentId')
+    if not current_id:
+        return {'ok': True, 'compacted': False, 'reason': 'empty'}
+
     branch_messages = get_message_list(messages_map, current_id)
     _system, checkpoint_messages, active_messages, summary_index, summary_output, previous_summary = (
         _stored_checkpoint_view(branch_messages)
@@ -2027,7 +2030,6 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
         ),
         externalized_refs_enable=config.get('externalized_refs_enable', False),
         externalized_refs_token_threshold=config.get('externalized_refs_token_threshold', 10000),
-        message_id=current_id,
     )
     if not await ChatMessages.update_context_summary(chat.id, current_id, summary):
         raise RuntimeError('Context compaction checkpoint could not be saved')
@@ -2133,7 +2135,6 @@ async def _completed_turn_checkpoint(
             if tool_refs_active is None
             else tool_refs_active,
             externalized_refs_token_threshold=config.get('externalized_refs_token_threshold', 10000),
-            message_id=metadata['message_id'],
             prefix_body=prefix_body,
         )
         await _save_checkpoint(metadata['chat_id'], metadata['message_id'], summary)
@@ -2709,13 +2710,12 @@ async def _generate_summary(
     previous_summary_meta: dict | None = None,
     externalized_refs_enable: bool = False,
     externalized_refs_token_threshold: int = 10000,
-    message_id: str | None = None,
     prefix_body: dict | None = None,
 ) -> str:
     from open_webui.utils.chat import generate_chat_completion
+    from open_webui.utils.models import add_tether_model
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {**dict(models.items()), request.state.model['id']: request.state.model}
+    models = await add_tether_model(request, user, model_id, models)
 
     task_config = await Config.get_many(
         'task.model.params',
@@ -2805,17 +2805,6 @@ async def _generate_summary(
     summary_metadata.pop('files', None)
     summary_metadata.pop('message_id', None)
     summary_metadata['task'] = 'context_compaction'
-    # get_event_call needs message_id only when this summary dispatches to the
-    # direct model itself; any other target stays emitter-inert like Core task requests.
-    direct_model = getattr(request.state, 'model', None)
-    summary_metadata.update(
-        {'message_id': message_id}
-        if message_id
-        and getattr(request.state, 'direct', False)
-        and isinstance(direct_model, dict)
-        and task_model_id == direct_model.get('id')
-        else {}
-    )
     summary_scope = {
         **request.scope,
         'state': {**(request.scope.get('state') or {}), 'metadata': summary_metadata},

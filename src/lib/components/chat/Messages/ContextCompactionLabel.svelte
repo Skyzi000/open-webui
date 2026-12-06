@@ -7,8 +7,13 @@
 
 	export let summary = '';
 	export let variant: 'checkpoint' | 'adoption' = 'checkpoint';
-	export let status: 'in_progress' | 'prefetching' | 'ready' | { error: string } | undefined =
-		undefined;
+	export let status:
+		| 'in_progress'
+		| 'prefetching'
+		| 'ready'
+		| 'failed'
+		| { error: string }
+		| undefined = undefined;
 	export let compactPreview = false;
 
 	$: rowClass = `flex w-full min-w-0 items-center gap-1.5 pt-0.5 pb-0.5 ${
@@ -27,8 +32,10 @@
 			>
 		{:else if status === 'ready'}
 			<span>{$i18n.t('Summary ready')}</span>
-		{:else}
+		{:else if typeof status === 'object'}
 			<span>{status.error}</span>
+		{:else}
+			<span>{$i18n.t('Context compaction failed')}</span>
 		{/if}
 	</div>
 {:else if summary.trim()}

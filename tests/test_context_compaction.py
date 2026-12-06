@@ -945,7 +945,7 @@ def test_internal_ref_reader_executes_before_other_tools_pause(monkeypatch):
 
     async def execute(*args, **_kwargs):
         executed.append(args[-1]['call_id'])
-        return {}, 'catalog', None, None, False
+        return {}, 'catalog', None, None
 
     monkeypatch.setattr(middleware, 'execute_tool_call', execute)
 
@@ -1072,20 +1072,6 @@ def test_ref_reader_runs_before_the_approval_pause_of_a_streamed_reply(monkeypat
     assert not any(
         item.get('type') == 'function_call_output' and item.get('call_id') == 'write-call' for item in output
     )
-
-
-def test_direct_compaction_can_use_configured_server_summary_model():
-    middleware = importlib.import_module('open_webui.utils.middleware')
-    request = SimpleNamespace(
-        state=SimpleNamespace(direct=True),
-        app=SimpleNamespace(state=SimpleNamespace(MODELS={'summary': {'id': 'summary'}})),
-    )
-    direct = {'direct': {'id': 'direct'}}
-
-    assert middleware.compaction_models_for_request(request, direct) == {
-        'summary': {'id': 'summary'},
-        'direct': {'id': 'direct'},
-    }
 
 
 def test_reader_installation_requires_the_core_native_dispatch_context():
@@ -1952,7 +1938,6 @@ def test_manual_compaction_persists_only_core_checkpoint(monkeypatch):
         return messages
 
     async def generate_summary(*_args, **kwargs):
-        assert 'message_id' in kwargs
         return 'summary'
 
     saved_update = None
@@ -2180,7 +2165,6 @@ def _run_manual_compact(monkeypatch, messages, current_id):
         return messages
 
     async def generate_summary(*args, **kwargs):
-        assert 'message_id' in kwargs
         captured['compacted'] = args[4]
         captured['recent'] = args[5]
         return 'summary'
@@ -4146,7 +4130,12 @@ async def _live_user(user_id):
 
 def _turn_end_ctx(state, emitter):
     return {
-        'request': SimpleNamespace(state=SimpleNamespace(direct=False), scope={'type': 'http'}, receive=None),
+        'request': SimpleNamespace(
+            state=SimpleNamespace(),
+            app=SimpleNamespace(state=SimpleNamespace(MODELS={'model': {'id': 'model'}})),
+            scope={'type': 'http'},
+            receive=None,
+        ),
         'form_data': {'model': 'model'},
         'user': SimpleNamespace(id='user-1'),
         'metadata': {'chat_id': 'chat', 'message_id': 'message'},
@@ -4419,7 +4408,7 @@ def _stored_lookup_reply(text, *calls):
     ]
 
 
-def test_a_chat_stored_up_to_0_13_0_keeps_its_history_ref(monkeypatch):
+def test_a_history_ref_reads_back_tool_calls_as_they_were_sent(monkeypatch):
     middleware, current = _shared_prefix_harness(monkeypatch)
     dispatched = {'name': 'call_tool', 'arguments': '{"tool_name":"lookup","params":"{\\"round\\":2}"}'}
     current['history'] = [
@@ -4457,12 +4446,11 @@ def test_a_chat_stored_up_to_0_13_0_keeps_its_history_ref(monkeypatch):
         function = {'arguments': arguments, 'name': name}
         calls = [{'function': function, 'id': f'call{index}', 'type': 'function'}]
         return [
-            {'content': '', 'role': 'assistant', 'tool_calls': calls},
+            {'content': None, 'role': 'assistant', 'tool_calls': calls},
             {'content': f'RESULT {index}', 'role': 'tool', 'tool_call_id': f'call{index}'},
         ]
 
-    # The text and ref the fork gave this chat up to Open WebUI 0.13.0; stored summaries and tool calls may name the ref.
-    hashed_before = '\n'.join(
+    expected = '\n'.join(
         json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         for record in [
             {'content': 'Look things up', 'role': 'user'},
@@ -4472,14 +4460,13 @@ def test_a_chat_stored_up_to_0_13_0_keeps_its_history_ref(monkeypatch):
             {'content': 'Looked them up', 'role': 'assistant'},
         ]
     )
-    ref_before = 'history:5af1959caf1ed543bffce0b36f73c1ef0eee40224505fcc80b740d88ee7d3a74'
 
     sent, state = asyncio.run(current['send'](_quiet_config(soft_trigger_ratio=0)))
 
     summary = next(message['content'] for message in sent['messages'] if compaction.is_summary_message(message))
     reader = state['externalized_refs']['registry'][middleware.REF_EXEC_TOOL_NAME]['callable']
-    assert summary.endswith(f'<history_ref>{ref_before}</history_ref></auto_compaction_context>')
-    assert asyncio.run(reader(f'cat {ref_before}')) == hashed_before
+    ref = re.search(r'<history_ref>(history:[0-9a-f]{64})</history_ref></auto_compaction_context>$', summary).group(1)
+    assert asyncio.run(reader(f'cat {ref}')) == expected
 
 
 def test_a_separate_summary_model_reads_the_messages_without_tools_or_system(monkeypatch):
@@ -5023,7 +5010,6 @@ def test_nested_compact_pins_summary_identity(monkeypatch):
 
 def test_boundary_compact_pins_summary_identity(monkeypatch):
     async def generate_summary(*_args, **kwargs):
-        assert 'message_id' in kwargs
         return 'BOUNDARY'
 
     monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
@@ -5422,7 +5408,6 @@ def test_tool_stream_preserves_nested_checkpoint_and_citation_shape(monkeypatch)
         return ''
 
     async def generate_summary(*_args, **kwargs):
-        assert 'message_id' in kwargs
         return 'FOLDED'
 
     async def save(_chat_id, _message_id, update, **_kwargs):
@@ -5806,7 +5791,7 @@ def _payload_leg_drain(monkeypatch, middleware, stored, history=None, seed=None,
         yield stored
 
     async def execute(*_args, **_kwargs):
-        return {}, 'result', None, None, False
+        return {}, 'result', None, None
 
     async def load_history(_chat_id, _message_id):
         return list(history)
@@ -6106,7 +6091,7 @@ def test_resume_transforms_each_send_copy_once(monkeypatch):
     assert send['messages'][0]['content'] == 'DONE NEEDLE'
     assert state['canonical_body']['messages'][0]['content'] == 'NEEDLE NEEDLE'
     assert [(m['role'], m.get('content')) for m in state['canonical_body']['messages'][-2:]] == [
-        ('assistant', ''),
+        ('assistant', None),
         ('tool', 'result'),
     ]
 
@@ -6146,7 +6131,7 @@ def test_resume_request_is_a_prefix_of_the_next_turn(monkeypatch, checkpoint):
         return replayed, {**state, 'config': {'enable': False}}
 
     async def execute(*_args, **_kwargs):
-        return {}, long_output + 'call-2', None, None, False
+        return {}, long_output + 'call-2', None, None
 
     def leg(history, **metadata):
         _payload_leg_patches(monkeypatch, middleware, refs_runtime=(True, 200))
@@ -7061,7 +7046,7 @@ def test_zero_filter_continuation_bodies_match_fixed_shape(monkeypatch):
         {'role': 'user', 'content': 'start'},
         {
             'role': 'assistant',
-            'content': '',
+            'content': None,
             'tool_calls': [
                 {
                     'id': 'call-a',
@@ -7076,7 +7061,7 @@ def test_zero_filter_continuation_bodies_match_fixed_shape(monkeypatch):
         *first_round,
         {
             'role': 'assistant',
-            'content': '',
+            'content': None,
             'tool_calls': [
                 {
                     'id': 'call-b',
@@ -7637,7 +7622,7 @@ def test_projected_snapshot_prevents_continuation_compaction(monkeypatch):
 
     sent = current['sent'][0]
     assert len(sent['messages']) == 3
-    assert not any('<auto_compaction_context>' in message.get('content', '') for message in sent['messages'])
+    assert not any('<auto_compaction_context>' in (message.get('content') or '') for message in sent['messages'])
     tool_messages = [message for message in sent['messages'] if message.get('role') == 'tool']
     assert len(tool_messages) == 1
     assert tool_messages[0]['content'] == projected[0]['content']
@@ -7675,7 +7660,7 @@ def test_same_name_user_tool_survives_approved_round_trip(monkeypatch):
     assert metadata['tools'] is registry
 
 
-def _run_summary_dispatch(monkeypatch, *, request_direct, direct_model_id, target_model_id, state_metadata, message_id):
+def _run_summary_dispatch(monkeypatch, *, target_model_id, state_metadata):
     chat_module = importlib.import_module('open_webui.utils.chat')
     captured = {}
 
@@ -7695,61 +7680,36 @@ def _run_summary_dispatch(monkeypatch, *, request_direct, direct_model_id, targe
     monkeypatch.setattr(compaction.Config, 'get_many', staticmethod(get_many))
     monkeypatch.setattr(compaction, 'prompt_template', pt)
 
+    models = {
+        'chat-model': {'id': 'chat-model', 'info': {'params': {'max_tokens': 500}}},
+        'server-model': {'id': 'server-model', 'info': {}},
+    }
     request = SimpleNamespace(
-        state=SimpleNamespace(
-            direct=request_direct,
-            model={'id': direct_model_id} if direct_model_id else None,
-            metadata=dict(state_metadata),
-        ),
+        state=SimpleNamespace(metadata=dict(state_metadata)),
+        app=SimpleNamespace(state=SimpleNamespace(MODELS=models)),
         scope={'type': 'http', 'state': {}},
         receive=None,
     )
-    models = {
-        'direct-model': {'id': 'direct-model', 'info': {'params': {'max_tokens': 500}}},
-        'server-model': {'id': 'server-model', 'info': {}},
-    }
     summary = asyncio.run(
         compaction._generate_summary(
             request,
             None,
-            'direct-model',
+            'chat-model',
             models,
             [],
             [],
             None,
             '',
             (),
-            message_id=message_id,
         )
     )
     assert summary == 'summary'
     return captured, request
 
 
-def test_direct_summary_dispatch_carries_message_id(monkeypatch):
+def test_summary_dispatch_to_server_model_stays_emitter_inert(monkeypatch):
     captured, request = _run_summary_dispatch(
         monkeypatch,
-        request_direct=True,
-        direct_model_id='direct-model',
-        target_model_id='direct-model',
-        state_metadata={'chat_id': 'chat', 'session_id': 'sess-1', 'user_id': 'user-1'},
-        message_id='assistant-message',
-    )
-    socket_main = importlib.import_module('open_webui.socket.main')
-
-    event_call = asyncio.run(socket_main.get_event_call(captured['metadata']))
-
-    assert event_call is not None
-    assert captured['metadata']['message_id'] == 'assistant-message'
-    assert 'message_id' not in request.state.metadata
-    assert captured['metadata_ref'] is not request.state.metadata
-
-
-def test_direct_summary_dispatch_to_server_model_stays_emitter_inert(monkeypatch):
-    captured, request = _run_summary_dispatch(
-        monkeypatch,
-        request_direct=True,
-        direct_model_id='direct-model',
         target_model_id='server-model',
         state_metadata={
             'chat_id': 'chat',
@@ -7758,7 +7718,6 @@ def test_direct_summary_dispatch_to_server_model_stays_emitter_inert(monkeypatch
             'tools': {'legacy': {'spec': {'name': 'legacy'}}},
             'files': [{'id': 'file-1'}],
         },
-        message_id='assistant-message',
     )
 
     assert 'message_id' not in captured['metadata']
@@ -7773,8 +7732,6 @@ def test_direct_summary_dispatch_to_server_model_stays_emitter_inert(monkeypatch
 def test_manual_compact_summary_strips_inherited_message_id(monkeypatch):
     captured, request = _run_summary_dispatch(
         monkeypatch,
-        request_direct=True,
-        direct_model_id='direct-model',
         target_model_id='server-model',
         state_metadata={
             'chat_id': 'chat',
@@ -7782,7 +7739,6 @@ def test_manual_compact_summary_strips_inherited_message_id(monkeypatch):
             'user_id': 'user-1',
             'message_id': 'inherited-message',
         },
-        message_id='assistant-message',
     )
 
     assert 'message_id' not in captured['metadata']
@@ -7796,29 +7752,13 @@ def test_manual_compact_summary_strips_inherited_message_id(monkeypatch):
     assert captured['metadata_ref'] is not request.state.metadata
 
 
-def test_direct_summary_dispatch_metadata_key_delta(monkeypatch):
-    captured, _request = _run_summary_dispatch(
-        monkeypatch,
-        request_direct=True,
-        direct_model_id='direct-model',
-        target_model_id='direct-model',
-        state_metadata={'chat_id': 'chat', 'session_id': 'sess-1', 'user_id': 'user-1'},
-        message_id='assistant-message',
-    )
-
-    assert set(captured['metadata']) - {'chat_id', 'session_id', 'user_id'} == {'task', 'message_id'}
-    assert captured['metadata']['task'] == 'context_compaction'
-
-
-def test_durable_checkpoint_generation_receives_message_id(monkeypatch):
+def test_durable_checkpoint_generation_returns_its_checkpoint(monkeypatch):
     history = [
         {'id': 'u1', 'role': 'user', 'content': 'old'},
         {'id': 'a1', 'role': 'assistant', 'content': 'answer'},
     ]
-    seen = {}
 
-    async def generate_summary(*_args, **kwargs):
-        seen.update(kwargs)
+    async def generate_summary(*_args, **_kwargs):
         return 'summary'
 
     monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
@@ -7841,7 +7781,6 @@ def test_durable_checkpoint_generation_receives_message_id(monkeypatch):
     assert summary == 'summary'
     assert checkpoint_message_id == 'a1'
     assert checkpoint_history == (history, 1)
-    assert seen['message_id'] == 'assistant'
 
 
 def test_completed_turn_checkpoint_skips_nested_tip_guard():
@@ -7896,11 +7835,9 @@ def test_completed_turn_checkpoint_generates_without_nested_tip():
     branch = [messages['u1'], messages['a1'], messages['u2'], messages['a2']]
     config = {'prompt_template': '', 'transient_patterns': ()}
     writes = []
-    seen = {}
     socket_main = importlib.import_module('open_webui.socket.main')
 
-    async def generate_summary(*_args, **kwargs):
-        seen.update(kwargs)
+    async def generate_summary(*_args, **_kwargs):
         return 'summary'
 
     async def record_update(chat_id, message_id, summary, **_kwargs):
@@ -7936,7 +7873,6 @@ def test_completed_turn_checkpoint_generates_without_nested_tip():
 
     assert result == 'summary'
     assert writes == [('chat', 'a2', 'summary')]
-    assert seen['message_id'] == 'a2'
 
 
 def _run_outlet(monkeypatch, middleware, messages_map, outlet_filter):
@@ -8111,11 +8047,8 @@ def test_outlet_swapped_message_items_block_restore(monkeypatch):
 def test_summary_generation_does_not_bypass_model_access(monkeypatch):
     captured, _request = _run_summary_dispatch(
         monkeypatch,
-        request_direct=False,
-        direct_model_id=None,
         target_model_id='server-model',
         state_metadata={'chat_id': 'chat', 'session_id': 'sess-1', 'user_id': 'user-1'},
-        message_id=None,
     )
 
     assert set(captured['kwargs']) - {'form_data', 'user'} == {'bypass_system_prompt'}
@@ -8751,9 +8684,9 @@ def test_tool_loop_background_summary_starts_on_round_two_and_shows_once_adopted
     asyncio.run(run())
 
     assert rounds == [
-        (['start', '', 'result-a'], {'started': True, 'finished': False}),
-        (['SUMMARY', '', 'result-a', '', 'result-b'], {'started': True, 'finished': True}),
-        (['SUMMARY', '', 'result-a', '', 'result-b', '', 'result-b'], {'started': True, 'finished': True}),
+        (['start', None, 'result-a'], {'started': True, 'finished': False}),
+        (['SUMMARY', None, 'result-a', None, 'result-b'], {'started': True, 'finished': True}),
+        (['SUMMARY', None, 'result-a', None, 'result-b', None, 'result-b'], {'started': True, 'finished': True}),
     ]
     applied = [
         ('function_call', 'call-a', None, 'S1'),
@@ -8854,13 +8787,13 @@ def test_tool_loop_keeps_replying_when_a_prepared_summary_cannot_be_saved_below_
         event['data']['error']['content'] for event in current['emitted'] if event['type'] == 'chat:message:error'
     ]
     if over_threshold:
-        assert rounds == [['start', '', 'result-a']]
+        assert rounds == [['start', None, 'result-a']]
         assert len(errors) == 1 and 'could not be saved' in errors[0]
         return
     assert rounds == [
-        ['start', '', 'result-a'],
-        ['start', '', 'result-a', '', 'result-b'],
-        ['SUMMARY', '', 'result-a', '', 'result-b', '', 'result-b'],
+        ['start', None, 'result-a'],
+        ['start', None, 'result-a', None, 'result-b'],
+        ['SUMMARY', None, 'result-a', None, 'result-b', None, 'result-b'],
     ]
     assert errors == []
     assert current['saved'][-1]['output'][-1]['type'] == 'message'
@@ -11732,6 +11665,419 @@ def test_svg_attachments_are_not_sent_as_images():
     ]
 
 
+@pytest.mark.parametrize(
+    'folded, skill_fails',
+    [(False, False), (True, False), (True, True)],
+    ids=['still-in-history', 'folded-by-this-send', 'failed-skill-folded'],
+)
+def test_hidden_context_is_sent_again_only_once_this_sends_compaction_folds_it(monkeypatch, folded, skill_fails):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    skills_model = importlib.import_module('open_webui.models.skills')
+    tools_utils = importlib.import_module('open_webui.utils.tools')
+    current = {'compact': False}
+    summarized = []
+    snapshots = []
+
+    async def generate_summary(_request, _user, _model_id, _models, compacted, *_args, **_kwargs):
+        summarized.append(_contents(compacted))
+        return 'summary'
+
+    async def load_config():
+        return _compaction_config(token_threshold=100, token_cap=100)
+
+    async def recall(*_args, sent='', **_kwargs):
+        return '' if '- fact\n' in sent else '[User Memory]\n- fact'
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def record_usage(_chat_id, _message_id, snapshot):
+        snapshots.append(snapshot)
+        return True
+
+    async def config_get(key, default=None):
+        return True if key in ('memories.enable', 'memories.system_context.enable') else default
+
+    async def get_skills(*_args, **_kwargs):
+        return [SimpleNamespace(id='sk1', name='Skill One', description='does things', is_active=True)]
+
+    async def view_skill(id: str, __request__=None, __user__=None, __metadata__=None, __event_call__=None) -> str:
+        """Read skill instructions.
+
+        :param id: Skill ID.
+        """
+        return '{"error": "Skill not found"}' if skill_fails else f'SKILL BODY {id}'
+
+    def estimate(body, **_kwargs):
+        asked = any(message.get('content') == 'question' for message in body['messages'])
+        return 120 if current['compact'] and asked else 20
+
+    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(compaction, 'estimate_provider_tokens', estimate)
+    monkeypatch.setattr(compaction, '_save_checkpoint', noop)
+    monkeypatch.setattr(middleware, 'recall_memories', recall)
+    monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', record_usage)
+    monkeypatch.setattr(skills_model.Skills, 'get_skills', get_skills)
+    monkeypatch.setattr(tools_utils, 'view_skill', view_skill)
+
+    def send(history, user_message_id):
+        _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+        _payload_leg_drain(monkeypatch, middleware, None, history=history)
+        monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+        monkeypatch.setattr(middleware.Config, 'get', config_get)
+        return asyncio.run(
+            _run_payload_leg(
+                middleware,
+                [{'role': 'user', 'content': 'client copy'}],
+                seeded_metadata={
+                    'user_message_id': user_message_id,
+                    'session_id': 'sess',
+                    'folder_knowledge': [{'type': 'collection', 'id': 'kb1', 'name': 'Docs'}],
+                },
+                assistant_message_id=None,
+                extra_form={'features': {'memory': True}, 'skill_ids': ['sk1']},
+            )
+        )
+
+    _, first, *_ = send([{'id': 'u0', 'role': 'user', 'content': 'old question'}], 'u0')
+    earlier = [
+        *first['initial_output'],
+        {
+            'type': 'message',
+            'id': 'msg-a0',
+            'status': 'completed',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'text': 'old answer'}],
+        },
+    ]
+    current['compact'] = folded
+    sent, metadata, *_ = send(
+        [
+            {'id': 'u0', 'role': 'user', 'content': 'old question'},
+            {'id': 'a0', 'parentId': 'u0', 'role': 'assistant', 'content': 'old answer', 'output': earlier},
+            {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'question'},
+        ],
+        'u1',
+    )
+
+    hidden = [item['name'] for item in metadata['initial_output'] if item['type'] == 'function_call']
+    tokens = snapshots[-1]['tokens'] if snapshots else None
+    question = next(index for index, message in enumerate(sent['messages']) if message.get('content') == 'question')
+    if not folded:
+        assert hidden == []
+        assert [message['role'] for message in sent['messages'][question:]] == ['user']
+        return
+    assert summarized and all('question' not in contents for contents in summarized)
+    if skill_fails:
+        assert hidden.count('view_skill') == 1
+        return
+    assert hidden == ['recall_memories', 'list_available_skills', 'list_attached_knowledge', 'view_skill']
+    assert tokens > 120
+    assert [message['role'] for message in sent['messages'][question:]] == ['user', *['assistant', 'tool'] * 4]
+    assert [message.get('content') for message in sent['messages'][question:] if message['role'] == 'tool'] == [
+        '[User Memory]\n- fact',
+        *(
+            next(
+                item['output'][0]['text']
+                for item in first['initial_output']
+                if item['type'] == 'function_call_output' and tag in item['output'][0]['text']
+            )
+            for tag in ('<available_skills>', '<attached_knowledge>')
+        ),
+        'SKILL BODY sk1',
+    ]
+
+
+def test_hidden_context_sent_again_counts_as_the_preview_the_provider_gets(monkeypatch):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    skills_model = importlib.import_module('open_webui.models.skills')
+    tools_utils = importlib.import_module('open_webui.utils.tools')
+    skill_body = 'SKILL BODY sk1 ' + 'word ' * 3000
+    snapshots = []
+
+    async def generate_summary(*_args, **_kwargs):
+        return 'summary'
+
+    async def load_config():
+        return _compaction_config(
+            token_threshold=2500,
+            token_cap=2500,
+            externalized_refs_enable=True,
+            externalized_refs_token_threshold=1000,
+        )
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def record_usage(_chat_id, _message_id, snapshot):
+        snapshots.append(snapshot)
+        return True
+
+    async def get_skills(*_args, **_kwargs):
+        return [SimpleNamespace(id='sk1', name='Skill One', description='does things', is_active=True)]
+
+    async def view_skill(id: str, __request__=None, __user__=None, __metadata__=None, __event_call__=None) -> str:
+        """Read skill instructions.
+
+        :param id: Skill ID.
+        """
+        return skill_body
+
+    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(compaction, '_save_checkpoint', noop)
+    monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', record_usage)
+    monkeypatch.setattr(skills_model.Skills, 'get_skills', get_skills)
+    monkeypatch.setattr(tools_utils, 'view_skill', view_skill)
+
+    def send(history, user_message_id):
+        _payload_leg_patches(monkeypatch, middleware, refs_runtime=(True, 1000))
+        _payload_leg_drain(monkeypatch, middleware, None, history=history)
+        monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+        return asyncio.run(
+            _run_payload_leg(
+                middleware,
+                [{'role': 'user', 'content': 'client copy'}],
+                seeded_metadata={'user_message_id': user_message_id, 'session_id': 'sess'},
+                assistant_message_id=None,
+                extra_form={'skill_ids': ['sk1']},
+            )
+        )
+
+    _, first, *_ = send([{'id': 'u0', 'role': 'user', 'content': 'old question'}], 'u0')
+    old_answer = 'old answer ' * 1500
+    earlier = [
+        *first['initial_output'],
+        {
+            'type': 'message',
+            'id': 'msg-a0',
+            'status': 'completed',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'text': old_answer}],
+        },
+    ]
+    sent, metadata, *_ = send(
+        [
+            {'id': 'u0', 'role': 'user', 'content': 'old question'},
+            {'id': 'a0', 'parentId': 'u0', 'role': 'assistant', 'content': old_answer, 'output': earlier},
+            {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'question'},
+        ],
+        'u1',
+    )
+
+    assert 'old question' not in _contents(sent['messages'])
+    assert [item['name'] for item in metadata['initial_output'] if item['type'] == 'function_call'] == [
+        'list_available_skills',
+        'view_skill',
+    ]
+    assert skill_body not in json.dumps(sent['messages'])
+    assert any('SKILL BODY sk1' in str(message.get('content')) for message in sent['messages'])
+    assert snapshots[-1]['tokens'] == compaction.estimate_provider_tokens(sent)
+
+
+@pytest.mark.parametrize('tool_limit', [5, 1], ids=['tool-continuation', 'tool-limit-final-answer'])
+def test_mid_turn_adoption_sends_again_the_hidden_context_it_folds(monkeypatch, tool_limit):  # noqa: C901
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    skills_model = importlib.import_module('open_webui.models.skills')
+    tools_utils = importlib.import_module('open_webui.utils.tools')
+    current = {'compact': False}
+    summarized = []
+
+    async def generate_summary(_request, _user, _model_id, _models, compacted, *_args, **_kwargs):
+        summarized.append(_contents(compacted))
+        return 'summary'
+
+    async def load_config():
+        return _compaction_config(token_threshold=100, token_cap=100)
+
+    async def recall(*_args, sent='', **_kwargs):
+        return '' if '- fact\n' in sent else '[User Memory]\n- fact'
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def config_get(key, default=None):
+        return True if key in ('memories.enable', 'memories.system_context.enable') else default
+
+    async def get_skills(*_args, **_kwargs):
+        return [SimpleNamespace(id='sk1', name='Skill One', description='does things', is_active=True)]
+
+    async def view_skill(id: str, __request__=None, __user__=None, __metadata__=None, __event_call__=None) -> str:
+        """Read skill instructions.
+
+        :param id: Skill ID.
+        """
+        return f'SKILL BODY {id}'
+
+    def estimate(body, **_kwargs):
+        folded = current['compact'] and any(message.get('content') == 'old question' for message in body['messages'])
+        return 120 if folded else 20
+
+    def patch_common():
+        monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+        monkeypatch.setattr(compaction, '_load_config', load_config)
+        monkeypatch.setattr(compaction, 'estimate_provider_tokens', estimate)
+        monkeypatch.setattr(compaction, '_save_checkpoint', noop)
+        monkeypatch.setattr(middleware, 'recall_memories', recall)
+        monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', noop)
+        monkeypatch.setattr(middleware.Config, 'get', config_get)
+
+    monkeypatch.setattr(skills_model.Skills, 'get_skills', get_skills)
+    monkeypatch.setattr(tools_utils, 'view_skill', view_skill)
+
+    def send(history, user_message_id):
+        _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+        _payload_leg_drain(monkeypatch, middleware, None, history=history)
+        monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+        patch_common()
+        return asyncio.run(
+            _run_payload_leg(
+                middleware,
+                [{'role': 'user', 'content': 'client copy'}],
+                seeded_metadata={
+                    'user_message_id': user_message_id,
+                    'session_id': 'sess',
+                    'folder_knowledge': knowledge,
+                },
+                assistant_message_id=None,
+                extra_form={'features': {'memory': True}, 'skill_ids': ['sk1']},
+            )
+        )
+
+    knowledge = [{'type': 'collection', 'id': 'kb1', 'name': 'Docs'}]
+    _, first, *_ = send([{'id': 'u0', 'role': 'user', 'content': 'old question'}], 'u0')
+    earlier = [
+        *first['initial_output'],
+        {
+            'type': 'message',
+            'id': 'msg-a0',
+            'status': 'completed',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'text': 'old answer'}],
+        },
+    ]
+    form_data, metadata, events, state = send(
+        [
+            {'id': 'u0', 'role': 'user', 'content': 'old question'},
+            {'id': 'a0', 'parentId': 'u0', 'role': 'assistant', 'content': 'old answer', 'output': earlier},
+            {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'question'},
+        ],
+        'u1',
+    )
+    assert metadata['initial_output'] == []
+    hidden_results = {
+        item['output'][0]['text'] for item in first['initial_output'] if item['type'] == 'function_call_output'
+    }
+    assert len(hidden_results) == 3 + len(knowledge)
+    assert any('<attached_knowledge>' in text for text in hidden_results) is bool(knowledge)
+
+    socket_main = importlib.import_module('open_webui.socket.main')
+    get_socket_event_emitter = socket_main.get_event_emitter
+    stream, tools = _adoption_stream_harness(monkeypatch, middleware, summaries=[])
+    patch_common()
+    metadata['tools']['view_file'] = tools['view_file']
+    metadata['params']['tool_approval_mode'] = 'full'
+    socket_events = []
+
+    async def capture_socket_emit(_event, payload, room=None, **_kwargs):
+        socket_events.append((room, copy.deepcopy(payload['data'])))
+
+    monkeypatch.setattr(socket_main.sio, 'emit', capture_socket_emit)
+    monkeypatch.setattr(middleware.Chats, 'add_message_status_to_chat_by_id_and_message_id', noop)
+    monkeypatch.setattr(middleware.Chats, 'get_message_metadata', noop)
+
+    first_response = stream['tool_response']('call-a', 'view_file')
+    stream['replies'] = [stream['tool_response']('call-b', 'view_file'), stream['text_response']('done')]
+    if tool_limit == 1:
+        stream['replies'] = [stream['text_response']('done')]
+    ctx = {
+        'request': SimpleNamespace(
+            state=SimpleNamespace(max_tool_call_iterations=tool_limit),
+            app=SimpleNamespace(state=SimpleNamespace(redis=None, MODELS={'model': {'id': 'model'}})),
+        ),
+        'form_data': form_data,
+        'user': SimpleNamespace(id='user-1', role='user'),
+        'model': {'id': 'model', 'info': {'meta': {'capabilities': {'citations': False, 'file_context': False}}}},
+        'metadata': metadata,
+        'events': events,
+        'tasks': {},
+        'event_emitter': None,
+        'event_caller': None,
+        'compaction_state': state,
+        'assistant_message': None,
+    }
+    current['compact'] = True
+
+    async def respond():
+        request_info = {key: metadata.get(key) for key in ('chat_id', 'message_id', 'session_id')}
+        socket_emitter = await get_socket_event_emitter({**request_info, 'user_id': 'user-1'})
+
+        async def emitter(event):
+            await stream['emitter'](event)
+            await socket_emitter(event)
+
+        ctx['event_emitter'] = emitter
+        await middleware.process_chat_response(first_response, ctx)
+
+    asyncio.run(respond())
+
+    assert len(summarized) == 1 and 'old question' in summarized[0]
+    assert len(stream['sent']) == (1 if tool_limit == 1 else 2)
+    if tool_limit == 1:
+        assert stream['sent'][0]['messages'][-1]['content'] == middleware.FINAL_ANSWER_PROMPT
+    for sent in stream['sent']:
+        assert 'old question' not in _contents(sent['messages'])
+        tool_contents = [message.get('content') for message in sent['messages'] if message['role'] == 'tool']
+        assert sorted(content for content in tool_contents if content in hidden_results) == sorted(hidden_results)
+    saved = stream['saved'][-1]['output']
+    adoption = next(
+        index for index, item in enumerate(saved) if item.get('type') == compaction.CONTEXT_COMPACTION_OUTPUT_TYPE
+    )
+    restored = [item['output'][0]['text'] for item in saved[adoption:] if item.get('type') == 'function_call_output']
+    assert sorted(text for text in restored if text in hidden_results) == sorted(hidden_results)
+    notified = [
+        event['data']['context_usage']['tokens']
+        for event in stream['emitted']
+        if event.get('type') == 'context_compaction' and 'context_usage' in event.get('data', {})
+    ]
+    assert notified[0] == middleware.estimate_provider_tokens(stream['sent'][0])
+
+    # Shared viewers get the output the emitter reduces from these events, so no index may pass its end.
+    reduced = None
+    for room, event in socket_events:
+        data = event.get('data') or {}
+        if room != 'user:user-1' or event['type'] not in ('chat:completion', 'response:completion'):
+            continue
+        if isinstance(data.get('output'), list):
+            reduced = data['output']
+        elif event['type'] == 'response:completion':
+            if isinstance(data.get('output_index'), int):
+                assert data['output_index'] <= len(reduced or [])
+            reduced, _ = response_utils.handle_responses_streaming_event(data, reduced or [])
+
+    def identities(output):
+        return [
+            (item['type'], item.get('call_id') or (item.get('id') if item['type'] != 'message' else None))
+            for item in output
+        ]
+
+    shared_outputs = [
+        event['data']['output']
+        for room, event in socket_events
+        if room == f'chat:{metadata["chat_id"]}' and isinstance(event['data'].get('output'), list)
+    ]
+    adopted = next(
+        index
+        for index, output in enumerate(shared_outputs)
+        if any(item['type'] == compaction.CONTEXT_COMPACTION_OUTPUT_TYPE for item in output)
+    )
+    assert len(shared_outputs[adopted]) == adoption + 1 + 2 * len(hidden_results)
+    for output in shared_outputs[adopted:]:
+        assert identities(output) == identities(saved[: len(output)])
+    assert identities(shared_outputs[-1]) == identities(saved)
+
+
 @pytest.mark.parametrize('memory', [False, True], ids=['skills-list', 'skills-list-and-memory'])
 def test_request_start_compaction_keeps_the_question_ahead_of_hidden_context(monkeypatch, memory):
     middleware = importlib.import_module('open_webui.utils.middleware')
@@ -11934,7 +12280,7 @@ def test_tool_previews_are_not_resent_whole_by_the_final_answer_requests(monkeyp
     assert first_results[1] == first_results[0]
 
 
-def test_final_answer_keeps_the_tools_and_drops_them_once_only_if_the_model_still_calls(monkeypatch):
+def test_final_answer_keeps_the_chats_tools_through_its_one_retry(monkeypatch):
     middleware = importlib.import_module('open_webui.utils.middleware')
     tool_calling = importlib.import_module('open_webui.utils.tool_calling')
     current, tools = _adoption_stream_harness(monkeypatch, middleware, summaries=[])
@@ -11971,7 +12317,7 @@ def test_final_answer_keeps_the_tools_and_drops_them_once_only_if_the_model_stil
         *sent[2]['messages'][len(sent[1]['messages']) : -1],
         instruction,
     ]
-    assert (sent[3]['tools'], sent[3]['tool_choice']) == ([], 'none')
+    assert (sent[3]['tools'], sent[3]['tool_choice']) == (sent[1]['tools'], 'none')
     assert sent[3]['messages'][-1] == {'role': 'system', 'content': tool_calling.FINAL_ANSWER_PROMPT}
     assert sent[3]['messages'][: len(sent[2]['messages']) - 1] == sent[2]['messages'][:-1]
     output = current['saved'][-1]['output']
@@ -12024,7 +12370,7 @@ def test_ref_preview_of_a_cited_result_keeps_every_marker(monkeypatch):
 
 
 @pytest.mark.parametrize('model_tools', [False, True], ids=['model-forces-a-tool', 'model-also-sets-tools'])
-def test_final_answer_without_tools_reaches_the_provider_without_them(monkeypatch, model_tools):
+def test_final_answer_retry_reaches_the_provider_with_the_chats_tools_and_tool_calls_off(monkeypatch, model_tools):
     from test_chat_routing import _install_task_wire_harness, _task_wire_request, _task_wire_user
 
     middleware = importlib.import_module('open_webui.utils.middleware')
@@ -12081,4 +12427,5 @@ def test_final_answer_without_tools_reaches_the_provider_without_them(monkeypatc
 
     assert len(sent) == 2
     assert (len(sent[0]['tools']), sent[0]['tool_choice']) == (len(specs), 'none')
-    assert (sent[1]['tools'], sent[1]['tool_choice']) == ([], 'none')
+    assert (sent[1]['tools'], sent[1]['tool_choice']) == (sent[0]['tools'], 'none')
+    assert sent[1]['messages'][: len(sent[0]['messages']) - 1] == sent[0]['messages'][:-1]

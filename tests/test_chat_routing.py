@@ -409,41 +409,50 @@ def test_fallback_primary_uses_custom_capabilities_for_include_usage(monkeypatch
     assert primary['params']['compact_token_threshold'] == 12345
 
 
-@pytest.mark.parametrize(
-    'default_metadata, item_capabilities, expected',
-    [
-        ({}, {}, {'include_usage': True}),
-        ({'capabilities': {'usage': False}}, {}, None),
-        ({'capabilities': {'usage': False}}, {'usage': True}, {'include_usage': True}),
-    ],
-)
-def test_direct_connection_follows_the_global_usage_default(monkeypatch, default_metadata, item_capabilities, expected):
-    captured, request, user, _seen_keys = _install_provider_sink_harness(
-        monkeypatch, {}, config_values={'models.default_metadata': default_metadata}
-    )
-    sent = []
+def test_fanout_column_of_the_users_own_tether_model_is_sent_as_that_model(monkeypatch):
+    models_map = {
+        'preset-model': {
+            'id': 'preset-model',
+            'owned_by': 'openai',
+            'preset': True,
+            'info': {'base_model_id': 'base-model', 'meta': {'capabilities': {'usage': False}}},
+        },
+        'base-model': {'id': 'base-model', 'owned_by': 'openai', 'info': {}},
+    }
+    model_infos = {'preset-model': _EntryModelInfo({}, base_model_id='base-model')}
+    tether_model = {'id': 'tether-model', 'owned_by': 'openai', 'owner_id': 'user-1', 'connection_type': 'local'}
 
-    async def direct_sink(_request, form_data, user=None, models=None):
-        sent.append(form_data)
-        return {'status': True}
+    async def get_tether_model(_request, _user, model_id):
+        return tether_model if model_id == 'tether-model' else None
 
-    monkeypatch.setattr(chat, 'generate_direct_chat_completion', direct_sink)
-    request.app.state.MODELS = {'server-model': {'id': 'server-model', 'owned_by': 'openai', 'info': {}}}
-    model_item = {'id': 'direct-model', 'direct': True, 'owned_by': 'openai'}
-    if item_capabilities:
-        model_item['info'] = {'meta': {'capabilities': item_capabilities}}
+    captured, request, user, _seen_keys = _install_provider_sink_harness(monkeypatch, model_infos)
+    request.app.state.MODELS = models_map
+    monkeypatch.setattr(main, 'get_tether_model', get_tether_model)
+    monkeypatch.setattr(openai_router, 'get_tether_model', get_tether_model)
 
     _run_chat_completion(
         request,
         user,
         _base_form_data(
-            'direct-model',
-            [{'model_id': 'direct-model', 'message_id': 'm1'}],
-            model_item=model_item,
+            'preset-model',
+            [
+                {'model_id': 'preset-model', 'message_id': 'm1'},
+                {'model_id': 'tether-model', 'message_id': 'm2'},
+            ],
         ),
     )
 
-    assert sent[0].get('stream_options') == expected
+    assert captured['m1']['stream_options'] == '<absent>'
+    assert captured['m2']['model'] == 'tether-model'
+    assert captured['m2']['stream_options'] == {'include_usage': True}
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data('tether-model', [{'model_id': 'tether-model', 'message_id': 'm3'}]),
+    )
+
+    assert captured['m3']['model'] == 'tether-model'
 
 
 def test_inlet_reroute_resolves_final_model_system(monkeypatch):
@@ -1068,21 +1077,19 @@ async def _task_pipeline_passthrough(_request, payload, *_args):
     return payload
 
 
-def _task_wire_request(model_id, model_params, *, owned_by='openai', direct=False):
+def _task_wire_request(model_id, model_params, *, owned_by='openai'):
     model = {
         'id': model_id,
         'owned_by': owned_by,
         'info': {'params': copy.deepcopy(model_params or {})},
     }
     state = {'metadata': {}}
-    if direct:
-        state.update({'direct': True, 'model': model})
     return Request(
         {
             'type': 'http',
             'app': SimpleNamespace(
                 state=SimpleNamespace(
-                    MODELS={} if direct else {model_id: model},
+                    MODELS={model_id: model},
                     OPENAI_MODELS={model_id: {'urlIdx': 0}},
                 )
             ),
@@ -1110,11 +1117,7 @@ def _ollama_token_limits(payload):
 
 
 def _summary_models(request):
-    models = dict(request.app.state.MODELS.items())
-    direct_model = getattr(request.state, 'model', None)
-    if getattr(request.state, 'direct', False) and direct_model:
-        models[direct_model['id']] = direct_model
-    return models
+    return dict(request.app.state.MODELS.items())
 
 
 def _run_task_generation(kind, request, user, model_id):
@@ -1269,14 +1272,14 @@ def test_continue_context_keeps_temporary_output_and_approved_results(monkeypatc
         return stored
 
     async def execute(*args, **kwargs):
-        return {}, 'RESULT', None, None, False
+        return {}, 'RESULT', None, None
 
     @contextlib.asynccontextmanager
     async def edit_output(*args, **kwargs):
         yield stored
 
     async def get_chat(*args, **kwargs):
-        return SimpleNamespace(id='saved', user_id=user.id)
+        return SimpleNamespace(id='saved', user_id=user.id, chat={}, variables=None)
 
     async def load_history(*args, **kwargs):
         return [{'id': 'u1', 'role': 'user', 'content': 'start'}]
@@ -1413,41 +1416,3 @@ def test_unchanged_generation_paths_gain_no_fixed_limit(monkeypatch, kind):
 
     assert len(captured) == 1
     assert _wire_token_limits(captured[0]) == {}
-
-
-@pytest.mark.parametrize(
-    'model_params, expected',
-    [({}, {}), ({'max_tokens': 8192}, {'max_tokens': 8192})],
-)
-@pytest.mark.parametrize('kind', ['title', 'summary'])
-def test_direct_connection_keeps_explicit_model_max_tokens(monkeypatch, kind, model_params, expected):
-    # Direct connections bypass the server provider router, so an explicit
-    # model max_tokens only survives via the task-side inheritance.
-    captured = []
-
-    async def get_config(key, default=None):
-        if key.endswith('.enable'):
-            return True
-        if key.endswith('.prompt_template'):
-            return ''
-        return default
-
-    async def get_many(*keys):
-        return {key: await get_config(key) for key in keys}
-
-    async def fake_generate(_request, form_data=None, user=None, **_kwargs):
-        captured.append(form_data)
-        return {'choices': [{'message': {'content': 'ok'}, 'finish_reason': 'stop'}]}
-
-    monkeypatch.setattr(config_model.Config, 'get', staticmethod(get_config))
-    monkeypatch.setattr(config_model.Config, 'get_many', staticmethod(get_many))
-    monkeypatch.setattr(tasks_router, 'process_pipeline_inlet_filter', _task_pipeline_passthrough)
-    monkeypatch.setattr(tasks_router, 'generate_chat_completion', fake_generate)
-    monkeypatch.setattr(chat, 'generate_chat_completion', fake_generate)
-
-    request = _task_wire_request('direct-model', model_params, direct=True)
-
-    _run_task_generation(kind, request, _task_wire_user(), 'direct-model')
-
-    assert len(captured) == 1
-    assert _wire_token_limits(captured[0]) == expected

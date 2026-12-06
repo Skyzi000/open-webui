@@ -20,7 +20,8 @@
 	$: messageContent = getMessageContent(data);
 	// The fork prepares a summary on one message and starts using it from a later reply, which carries this record.
 	$: isCompacted = data?.message?.output?.some(
-		(item) => item?.type === 'open_webui:context_compaction'
+		(item) =>
+			item?.type === 'open_webui:context_compaction' && (item?.summary || item?.compaction_summary)
 	);
 	$: previewClass = `text-xs mt-0.5 ${isCompacted ? 'line-clamp-1' : 'line-clamp-2'}`;
 	$: modelName = data?.model
