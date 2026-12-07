@@ -3627,16 +3627,24 @@ async def process_chat_payload(
         projected_messages=snapshot,
     )
 
+    recall_messages = []
+    if use_builtin_tools and not metadata.get('assistant_message_id') and await memory_context_enabled(user, features):
+        user_texts = [
+            get_content_from_message(message) for message in canonical['messages'] if message.get('role') == 'user'
+        ]
+        recall_messages = [
+            {'role': 'user', 'content': text} for text in user_texts if isinstance(text, str) and text.strip()
+        ][-7:]
+
     # Hidden context is deduplicated against the history before this send's compaction, which can fold that copy.
     async def restore_hidden_context(messages, before, skipped_skill_ids=frozenset()):
         restored = []
-        if (
-            use_builtin_tools
-            and not metadata.get('assistant_message_id')
-            and get_tool_results(messages, 'recall_memories') != get_tool_results(before, 'recall_memories')
-            and await memory_context_enabled(user, features)
+        if recall_messages and get_tool_results(messages, 'recall_memories') != get_tool_results(
+            before, 'recall_memories'
         ):
-            restored.extend(await preload_memory(request, messages, user, model))
+            sent = ''.join(f'{result}\n' for result in get_tool_results(messages, 'recall_memories'))
+            result = await recall_memories(request, recall_messages, user, model, sent=sent)
+            restored.extend(hidden_tool_result('recall_memories', result) if result else [])
         for name, manifest in manifests.items():
             if get_last_tool_result(messages, name) != manifest:
                 restored.extend(hidden_tool_result(name, manifest))
@@ -7302,6 +7310,8 @@ async def streaming_chat_response_handler(response, ctx):
                                 payload_tools=None,
                                 native=(ctx['compaction_state'].get('externalized_refs') or {}).get('native'),
                             )
+                            prior_checkpoint = ctx['compaction_state'].get('checkpoint_history')
+                            uncompacted_messages = standalone_body['messages']
                             standalone_body = await _compact_final_provider_payload(
                                 request,
                                 user,
@@ -7313,6 +7323,11 @@ async def streaming_chat_response_handler(response, ctx):
                                 **checkpoint,
                                 projected_messages=snapshot,
                             )
+                            restored_output = []
+                            if ctx['compaction_state'].get('checkpoint_history') is not prior_checkpoint:
+                                standalone_body, restored_output = await _resend_folded_hidden_context(
+                                    ctx['compaction_state'], standalone_body, uncompacted_messages, model
+                                )
                             send_body = _send_copy(standalone_body)
                             if filter_functions:
                                 send_body, _ = await process_filter_functions(
@@ -7328,6 +7343,8 @@ async def streaming_chat_response_handler(response, ctx):
                             prev_held = ctx['compaction_state'].get('summary_message_content')
                             send_body = await apply_externalized_refs(send_body, ctx['compaction_state'])
                             _commit_walk_held(standalone_body, prev_held, ctx['compaction_state'])
+                            if restored_output:
+                                await _estimate_pending_send(ctx['compaction_state'], send_body)
                             ctx['compaction_state']['last_send_body'] = send_body
                             promoted_snapshot = _adopt_pending_context_usage(ctx['compaction_state'])
                             if promoted_snapshot is not None:
@@ -7338,7 +7355,7 @@ async def streaming_chat_response_handler(response, ctx):
                             if isinstance(res, StreamingResponse):
                                 continuation_body = standalone_body
                                 start_next_response()
-                                await append_adoption_record()
+                                await append_adoption_record(restored_output)
                                 try:
                                     await stream_body_handler(res, send_body)
                                 finally:

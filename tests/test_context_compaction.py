@@ -5671,6 +5671,7 @@ def _run_payload_leg(
     stream=True,
     models=None,
     extra_form=None,
+    knowledge=None,
 ):
     request = SimpleNamespace(
         state=SimpleNamespace(direct=False),
@@ -5701,6 +5702,8 @@ def _run_payload_leg(
         form_data['files'] = files
     form_data.update(extra_form or {})
     model = {'id': 'model', 'info': {'meta': {'capabilities': {'file_context': file_context}}}}
+    if knowledge is not None:
+        model['info']['meta']['knowledge'] = knowledge
     return middleware.process_chat_payload(
         request, form_data, SimpleNamespace(id='user-1', role='user'), metadata, model
     )
@@ -11848,6 +11851,234 @@ def test_mid_turn_adoption_sends_again_the_hidden_context_it_folds(monkeypatch, 
     for output in shared_outputs[adopted:]:
         assert identities(output) == identities(saved[: len(output)])
     assert identities(shared_outputs[-1]) == identities(saved)
+
+
+def test_first_send_recalls_memories_from_the_compacted_history(monkeypatch):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    old_question = 'older question begins ' + 'long observation ' * 900 + 'astronomy ' + 'detail ' * 110 + 'ends'
+    astronomy = '[User Memory]\n- astronomy fact'
+    queries = []
+
+    async def generate_summary(*_args, **_kwargs):
+        return 'summary'
+
+    async def load_config():
+        return _compaction_config(token_threshold=100, token_cap=100)
+
+    async def recall(_request, messages, *_args, sent='', **_kwargs):
+        query = ' '.join(message['content'] for message in messages if message['role'] == 'user')
+        queries.append('astronomy' in query)
+        return astronomy if 'astronomy' in query and '- astronomy fact\n' not in sent else ''
+
+    async def config_get(key, default=None):
+        return True if key in ('memories.enable', 'memories.system_context.enable') else default
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+    _payload_leg_drain(
+        monkeypatch,
+        middleware,
+        None,
+        history=[
+            {'id': 'u0', 'role': 'user', 'content': old_question},
+            {
+                'id': 'a0',
+                'parentId': 'u0',
+                'role': 'assistant',
+                'content': 'old answer',
+                'model': 'model',
+                'output': middleware.hidden_tool_result('recall_memories', astronomy),
+            },
+            {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'which flour for bread?'},
+        ],
+    )
+    monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(
+        compaction,
+        'estimate_provider_tokens',
+        lambda body, **_kwargs: 120 if any('astronomy' in str(text) for text in _contents(body['messages'])) else 20,
+    )
+    monkeypatch.setattr(compaction, '_save_checkpoint', noop)
+    monkeypatch.setattr(middleware, 'recall_memories', recall)
+    monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', noop)
+    monkeypatch.setattr(middleware.Config, 'get', config_get)
+    features = {'memory': True}
+    sent, *_ = asyncio.run(
+        _run_payload_leg(
+            middleware,
+            [{'role': 'user', 'content': 'client copy'}],
+            seeded_metadata={'user_message_id': 'u1', 'session_id': 'sess', 'features': features},
+            assistant_message_id=None,
+            extra_form={'features': features},
+        )
+    )
+
+    assert not any(old_question in str(text) for text in _contents(sent['messages']))
+    assert astronomy not in [message.get('content') for message in sent['messages'] if message['role'] == 'tool']
+    assert queries[-1] is False
+
+
+def test_legacy_code_interpreter_continuation_sends_again_the_hidden_context_it_folds(monkeypatch):  # noqa: C901
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    skills_model = importlib.import_module('open_webui.models.skills')
+    tools_utils = importlib.import_module('open_webui.utils.tools')
+    current = {'folds': ['old question', 'run1'], 'fold': None}
+    summarized = []
+    memory = '[User Memory]\n- fact'
+
+    async def generate_summary(_request, _user, _model_id, _models, compacted, *_args, **_kwargs):
+        summarized.append(_contents(compacted))
+        return 'summary'
+
+    async def load_config():
+        return _compaction_config(token_threshold=100, token_cap=100)
+
+    async def recall(_request, messages, *_args, **_kwargs):
+        question = [message['content'] for message in messages if message['role'] == 'user'][-1]
+        return memory if question.startswith('question') else '[User Memory]\n- unrelated'
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def config_get(key, default=None):
+        values = {
+            'memories.enable': True,
+            'memories.system_context.enable': True,
+            'code_interpreter.enable': True,
+            'code_interpreter.engine': 'pyodide',
+            'code_interpreter.prompt_template': '',
+        }
+        return values.get(key, default)
+
+    async def note_chat(_chat_id):
+        return SimpleNamespace(user_id='user-1', meta={'internal': True, 'type': 'note'})
+
+    async def legacy_tools(_request, form_data, *_args):
+        return form_data, {}
+
+    async def get_skills(*_args, **_kwargs):
+        return [SimpleNamespace(id='sk1', name='Skill One', description='does things', is_active=True)]
+
+    async def view_skill(id: str, __request__=None, __user__=None, __metadata__=None, __event_call__=None) -> str:
+        """Read skill instructions.
+
+        :param id: Skill ID.
+        """
+        return f'SKILL BODY {id}'
+
+    async def run_code(_event):
+        current['fold'] = current['folds'].pop(0)
+        return {'stdout': 'ran'}
+
+    def patch_common():
+        monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+        monkeypatch.setattr(compaction, '_load_config', load_config)
+        monkeypatch.setattr(
+            compaction,
+            'estimate_provider_tokens',
+            lambda body, **_kwargs: (
+                120
+                if current['fold']
+                and any(str(text).startswith(current['fold']) for text in _contents(body['messages']))
+                else 20
+            ),
+        )
+        monkeypatch.setattr(compaction, '_save_checkpoint', noop)
+        monkeypatch.setattr(middleware, 'recall_memories', recall)
+        monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', noop)
+        monkeypatch.setattr(middleware.Config, 'get', config_get)
+
+    monkeypatch.setattr(skills_model.Skills, 'get_skills', get_skills)
+    monkeypatch.setattr(tools_utils, 'view_skill', view_skill)
+    _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+    _payload_leg_drain(
+        monkeypatch,
+        middleware,
+        None,
+        history=[
+            {'id': 'u0', 'role': 'user', 'content': 'old question'},
+            {'id': 'a0', 'parentId': 'u0', 'role': 'assistant', 'content': 'old answer'},
+            {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'question'},
+        ],
+    )
+    monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+    monkeypatch.setattr(middleware.Chats, 'get_chat_metadata_by_id', note_chat)
+    monkeypatch.setattr(middleware, 'chat_completion_tools_handler', legacy_tools)
+    monkeypatch.setattr(middleware, 'get_event_emitter', lambda _metadata: asyncio.sleep(0, result=noop))
+    patch_common()
+    features = {'memory': True, 'code_interpreter': True}
+    form_data, metadata, events, state = asyncio.run(
+        _run_payload_leg(
+            middleware,
+            [{'role': 'user', 'content': 'client copy'}],
+            params={'function_calling': 'legacy'},
+            seeded_metadata={
+                'user_message_id': 'u1',
+                'session_id': 'sess',
+                'features': features,
+            },
+            assistant_message_id=None,
+            extra_form={'features': features, 'skill_ids': ['sk1']},
+            knowledge=[{'type': 'collection', 'id': 'kb1', 'name': 'Docs'}],
+        )
+    )
+    hidden = [item['name'] for item in metadata['initial_output'] if item['type'] == 'function_call']
+    assert hidden == ['recall_memories', 'list_available_skills', 'list_attached_knowledge', 'view_skill']
+    hidden_results = sorted(
+        item['output'][0]['text'] for item in metadata['initial_output'] if item['type'] == 'function_call_output'
+    )
+    assert memory in hidden_results and 'SKILL BODY sk1' in hidden_results
+
+    stream, _tools = _adoption_stream_harness(monkeypatch, middleware, summaries=[])
+    patch_common()
+    deltas = [
+        {'choices': [{'delta': {'content': f'{text}<code_interpreter type="code">print(1)'}}]}
+        for text in ('run1', 'run2')
+    ]
+    code_legs = [
+        StreamingResponse(
+            [f'data: {json.dumps(delta)}\n\n'.encode(), b'data: [DONE]\n\n'], media_type='text/event-stream'
+        )
+        for delta in deltas
+    ]
+    stream['replies'] = [code_legs[1], stream['text_response']('done')]
+    ctx = {
+        'request': SimpleNamespace(
+            state=SimpleNamespace(),
+            app=SimpleNamespace(state=SimpleNamespace(redis=None, MODELS={'model': {'id': 'model'}})),
+        ),
+        'form_data': form_data,
+        'user': SimpleNamespace(id='user-1', role='admin'),
+        'model': {'id': 'model', 'info': {'meta': {'capabilities': {'citations': False, 'file_context': False}}}},
+        'metadata': metadata,
+        'events': events,
+        'tasks': {},
+        'event_emitter': stream['emitter'],
+        'event_caller': run_code,
+        'compaction_state': state,
+        'assistant_message': None,
+    }
+
+    asyncio.run(middleware.process_chat_response(code_legs[0], ctx))
+
+    assert len(summarized) == 2 and 'old question' in summarized[0]
+    assert len(stream['sent']) == 2
+    assert all('old question' not in _contents(sent['messages']) for sent in stream['sent'])
+    assert [
+        sorted(message['content'] for message in sent['messages'] if message['role'] == 'tool')
+        for sent in stream['sent']
+    ] == [hidden_results, hidden_results]
+    saved = stream['saved'][-1]['output']
+    assert [item['type'] for item in saved].count('open_webui:code_interpreter') == 2
+    adoption = next(
+        index for index, item in enumerate(saved) if item.get('type') == compaction.CONTEXT_COMPACTION_OUTPUT_TYPE
+    )
+    restored = [item['name'] for item in saved[adoption:] if item.get('type') == 'function_call']
+    assert restored == hidden + hidden
 
 
 @pytest.mark.parametrize('memory', [False, True], ids=['skills-list', 'skills-list-and-memory'])
