@@ -2557,9 +2557,12 @@ async def process_chat_payload(
         metadata['selected_model_id'] = selected_model_id
         metadata['strategy'] = strategy
 
-    async def resolve_target_params(target_id: str | None, target_model: dict | None) -> tuple[dict, dict, bool]:
+    async def resolve_target_params(
+        target_id: str | None, target_model: dict | None
+    ) -> tuple[dict, dict, bool, str | None]:
         if target_id == resolved_model_id and resolved_model_params is not None:
             target_base = resolved_model_params
+            target_info = await Models.get_model_by_id(metadata.get('model_id'))
             bound_call = True
         else:
             target_info = await Models.get_model_by_id(target_id)
@@ -2574,10 +2577,13 @@ async def process_chat_payload(
                 target_info.params.model_dump() if target_info and target_info.params else {},
             )
             bound_call = False
-        return merge_model_params(target_base, request_params or {}), target_base, bound_call
+        saved_system = (target_info.params.model_dump() if target_info and target_info.params else {}).get('system')
+        return merge_model_params(target_base, request_params or {}), target_base, bound_call, saved_system
 
     if resolved_model_params is not None or default_model_params is not None or request_params is not None:
-        target_merged, target_base, bound_call = await resolve_target_params(form_data.get('model'), model)
+        target_merged, target_base, bound_call, saved_system = await resolve_target_params(
+            form_data.get('model'), model
+        )
         form_data['params'] = target_merged
         if model_control_args is not None:
             form_data['params'] = apply_model_controls(target_merged, *model_control_args)
@@ -2623,7 +2629,9 @@ async def process_chat_payload(
             form_data['stream_options'] = {**(form_data.get('stream_options') or {}), 'include_usage': True}
 
     # Keep the template before apply_params_to_form_data consumes the model parameters.
-    model_system_prompt_template = (form_data.get('params') or {}).get('system')
+    model_system_prompt_template = (
+        saved_system if request_params is not None else (form_data.get('params') or {}).get('system')
+    )
     params_model_id = form_data.get('model')
 
     payload_tools = form_data.get('tools', None)  # snapshot before filters
@@ -3484,8 +3492,7 @@ async def process_chat_payload(
     final_model_id = form_data.get('model')
     if final_model_id != params_model_id:
         final_model = request.app.state.MODELS.get(final_model_id)
-        final_model_params, _, _ = await resolve_target_params(final_model_id, final_model)
-        model_system_prompt_template = final_model_params.get('system')
+        *_, model_system_prompt_template = await resolve_target_params(final_model_id, final_model)
     resolved_model_system_prompt = await resolve_system_prompt(
         model_system_prompt_template,
         metadata,

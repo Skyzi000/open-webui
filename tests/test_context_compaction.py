@@ -1205,7 +1205,7 @@ def test_sync_missing_base_fallback_binds_custom_params_to_fallback_routing_id(m
             return {'system': 'fallback policy', 'temperature': 0.9}
 
     async def get_model(model_id):
-        assert model_id == 'fallback-model'
+        assert model_id in ('fallback-model', 'custom-model')
         return SimpleNamespace(params=FallbackParams())
 
     class StopAfterParams(Exception):
@@ -1224,7 +1224,7 @@ def test_sync_missing_base_fallback_binds_custom_params_to_fallback_routing_id(m
                 request,
                 {'model': 'fallback-model', 'messages': []},
                 None,
-                {'chat_id': ''},
+                {'chat_id': '', 'model_id': 'custom-model'},
                 {'id': 'fallback-model', 'owned_by': 'openai'},
                 default_model_params={},
                 request_params={'temperature': 0.7},

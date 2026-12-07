@@ -483,6 +483,54 @@ def test_inlet_reroute_resolves_final_model_system(monkeypatch):
     assert captured['m1']['system_prompt'] == 'rerouted system'
 
 
+@pytest.mark.parametrize(
+    ('reroute', 'system', 'messages', 'expected'),
+    [
+        (False, 'chat system', [{'role': 'system', 'content': 'chat system'}], 'primary system\nchat system'),
+        (True, 'chat system', [{'role': 'system', 'content': 'chat system'}], 'rerouted system\nchat system'),
+        (False, 'chat system', [], 'primary system'),
+        (False, '', [{'role': 'system', 'content': ''}], 'primary system'),
+        (
+            False,
+            'chat system',
+            [{'role': 'system', 'content': 'chat system\nsubagent'}],
+            'primary system\nchat system\nsubagent',
+        ),
+    ],
+    ids=['chat-controls', 'inlet-reroute', 'params-only', 'empty', 'subagent-first-request'],
+)
+def test_chat_controls_system_keeps_the_model_system(monkeypatch, reroute, system, messages, expected):
+    model_infos = {
+        'primary-model': _EntryModelInfo({'system': 'primary system'}),
+        'rerouted-model': _EntryModelInfo({'system': 'rerouted system'}),
+    }
+    captured, request, user, _seen_keys = _install_provider_sink_harness(monkeypatch, model_infos)
+
+    async def rerouting_inlet(_request, form_data, _user, _models):
+        form_data['model'] = 'rerouted-model'
+        return form_data
+
+    if reroute:
+        monkeypatch.setattr(middleware, 'process_pipeline_inlet_filter', rerouting_inlet)
+    request.app.state.MODELS = {
+        'primary-model': {'id': 'primary-model', 'owned_by': 'openai', 'info': {}},
+        'rerouted-model': {'id': 'rerouted-model', 'owned_by': 'openai', 'info': {}},
+    }
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'primary-model',
+            [{'model_id': 'primary-model', 'message_id': 'm1'}],
+            params={'system': system},
+            messages=[*messages, {'role': 'user', 'content': 'hi'}],
+        ),
+    )
+
+    assert captured['m1']['system_prompt'] == expected
+
+
 def test_inlet_mid_chain_system_reaches_provider_in_place(monkeypatch):
     models_map = {'primary-model': {'id': 'primary-model', 'owned_by': 'openai', 'info': {}}}
     model_infos = {'primary-model': _EntryModelInfo({'system': 'primary system'})}
@@ -1425,6 +1473,46 @@ def test_main_chat_sends_the_model_system_prompt_once(monkeypatch, owned_by):
 
     assert len(wire) == 1
     assert [message['content'] for message in wire[0]['messages'] if message['role'] == 'system'] == ['MODEL SYSTEM']
+
+
+@pytest.mark.parametrize(
+    ('owned_by', 'model_params', 'chat_system', 'expected'),
+    [
+        ('openai', {}, 'CHAT', ['CHAT']),
+        ('openai', {}, None, []),
+        ('ollama', {}, 'CHAT', ['CHAT']),
+        ('ollama', {}, None, []),
+        ('openai', {'system': 'MODEL SYSTEM'}, 'CHAT', ['MODEL SYSTEM\nCHAT']),
+    ],
+)
+def test_main_chat_never_sends_the_default_params_system(monkeypatch, owned_by, model_params, chat_system, expected):
+    send_to_openai = chat.generate_openai_chat_completion
+    wire = _install_task_wire_harness(monkeypatch, model_params=model_params)
+    _captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch,
+        {'wire-model': _EntryModelInfo(model_params)},
+        {'openai.enable': True, 'ollama.enable': True, 'models.default_params': {'system': 'GLOBAL'}},
+    )
+    monkeypatch.setattr(chat, 'generate_openai_chat_completion', send_to_openai)
+    request.app.state.MODELS = {
+        'wire-model': {'id': 'wire-model', 'owned_by': owned_by, 'info': {'params': copy.deepcopy(model_params)}}
+    }
+    request.app.state.OPENAI_MODELS = {'wire-model': {'urlIdx': 0}}
+    extra = {}
+    if chat_system:
+        extra = {
+            'params': {'system': chat_system},
+            'messages': [{'role': 'system', 'content': chat_system}, {'role': 'user', 'content': 'hi'}],
+        }
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data('wire-model', [{'model_id': 'wire-model', 'message_id': 'm1'}], stream=False, **extra),
+    )
+
+    assert len(wire) == 1
+    assert [message['content'] for message in wire[0]['messages'] if message['role'] == 'system'] == expected
 
 
 @pytest.mark.parametrize('kind', ['normal_chat', 'follow_up'])
