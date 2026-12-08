@@ -3492,7 +3492,11 @@ async def process_chat_payload(
     final_model_id = form_data.get('model')
     if final_model_id != params_model_id:
         final_model = request.app.state.MODELS.get(final_model_id)
-        *_, model_system_prompt_template = await resolve_target_params(final_model_id, final_model)
+        if (final_model or {}).get('owned_by') == 'router':
+            model_system_prompt_template = None
+            compaction_state['provider_system_prompt'] = True
+        else:
+            *_, model_system_prompt_template = await resolve_target_params(final_model_id, final_model)
     resolved_model_system_prompt = await resolve_system_prompt(
         model_system_prompt_template,
         metadata,
@@ -5079,7 +5083,8 @@ async def streaming_chat_response_handler(response, ctx):
                 request,
                 candidate,
                 user,
-                bypass_system_prompt=True,
+                bypass_system_prompt=bool(candidate.get('previous_response_id'))
+                or not (ctx.get('compaction_state') or {}).get('provider_system_prompt'),
             )
             return response, candidate
 

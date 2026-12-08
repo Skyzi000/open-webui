@@ -1835,7 +1835,7 @@ async def chat_completion(
                     request,
                     form_data,
                     user,
-                    bypass_system_prompt=True,
+                    bypass_system_prompt=not compaction_state.get('provider_system_prompt'),
                 )
 
                 if isinstance(response, Response) and response.status_code >= 400:

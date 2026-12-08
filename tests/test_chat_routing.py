@@ -531,6 +531,167 @@ def test_chat_controls_system_keeps_the_model_system(monkeypatch, reroute, syste
     assert captured['m1']['system_prompt'] == expected
 
 
+@pytest.mark.parametrize(
+    ('case', 'expected'),
+    [
+        ({'start': 'router'}, ('target', ['target system\nchat system'], 'target', [])),
+        ({'router_params': {}}, ('target', ['target system\nchat system'], 'target', [])),
+        ({}, ('target', ['target system\nchat system'], 'target', [])),
+        ({'denied': ('router',)}, (None, None, None, ['access denied router'])),
+        ({'denied': ('target',)}, (None, None, None, ['access denied target'])),
+        ({'denied': ('router', 'target'), 'bypass': True}, ('target', ['target system\nchat system'], 'target', [])),
+        ({'tether': True}, ('tether-target', ['chat system'], 'tether-target', [])),
+        ({'saved': True}, ('target', ['target system\nchat system'], 'target', [])),
+        ({'saved': True, 'inlet_word': True}, ('target', ['target system\nchat system'], 'target', [])),
+        ({'request_word': True}, ('target', ['target system\nchat system'], 'target', [])),
+        ({'request_model': 'other'}, ('other', ['other system\nchat system'], None, [])),
+    ],
+    ids=[
+        'router-selected',
+        'inlet-router',
+        'inlet-router-with-system',
+        'router-denied',
+        'target-denied',
+        'access-bypass',
+        'tether-target',
+        'saved-chat',
+        'saved-chat-inlet-word',
+        'request-filter-word',
+        'request-filter-model',
+    ],
+)
+def test_router_target_system_reaches_provider(monkeypatch, case, expected):  # noqa: C901
+    model_infos = {
+        'primary-model': _EntryModelInfo({'system': 'primary system'}),
+        'router': _EntryModelInfo(case.get('router_params', {'system': 'router system'})),
+        'target': _EntryModelInfo({'system': 'target system'}),
+        'other': _EntryModelInfo({'system': 'other system'}),
+    }
+    send_to_openai = chat.generate_openai_chat_completion
+    wire = _install_task_wire_harness(monkeypatch)
+    _captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch, model_infos, {'openai.enable': True, 'ollama.enable': True}
+    )
+    user.role = 'user'
+    request.app.state.MODELS = {
+        model_id: {'id': model_id, 'owned_by': 'router' if model_id == 'router' else 'openai', 'info': {}}
+        for model_id in model_infos
+    }
+    request.app.state.OPENAI_MODELS = {model_id: {'urlIdx': 0} for model_id in model_infos}
+    sent, responses, errors = [], [], []
+    words = ('stored question', 'inlet word', 'request word')
+
+    async def send(request=None, form_data=None, user=None):
+        if form_data['model'] == 'tether-target':
+            sent.append({'model': form_data['model'], 'messages': copy.deepcopy(form_data['messages'])})
+            return {'choices': [{'message': {'content': 'ok'}}]}
+        return await send_to_openai(request=request, form_data=form_data, user=user)
+
+    async def resolve(_model_id, form_data, _user):
+        if case.get('tether'):
+            return 'tether-target', None
+        texts = ' '.join(str(message.get('content')) for message in form_data['messages'])
+        wanted = [word for word, flag in zip(words, ('saved', 'inlet_word', 'request_word')) if case.get(flag)]
+        return ('target' if all(word in texts for word in wanted) else 'other'), None
+
+    async def switch_to_router(_request, form_data, _user, _models):
+        form_data['model'] = 'router'
+        if case.get('inlet_word'):
+            form_data['messages'][-1]['content'] += ' inlet word'
+        return form_data
+
+    async def request_filter(**kwargs):
+        form_data = kwargs['form_data']
+        if kwargs.get('filter_type') == 'request':
+            if case.get('request_word'):
+                form_data['messages'][-1]['content'] += ' request word'
+            form_data['model'] = case.get('request_model', form_data['model'])
+        return form_data, {}
+
+    async def filters(*_args, **_kwargs):
+        return [object()]
+
+    async def check_access(_user, model, *_args, **_kwargs):
+        if model.get('id') in case.get('denied', ()):
+            raise Exception(f'access denied {model["id"]}')
+
+    async def add_tether_model(request, _user, _model_id):
+        owned = {'id': 'tether-target', 'owned_by': 'openai', 'owner_id': 'user-1', 'info': {}}
+        return {**request.app.state.MODELS, 'tether-target': owned}
+
+    async def get_emitter(*_args, **_kwargs):
+        async def emit(event):
+            if event.get('type') == 'chat:message:error':
+                errors.append(event['data']['error']['content'])
+
+        return emit
+
+    async def respond(response, *_args, **_kwargs):
+        responses.append(response)
+        return {'status': True}
+
+    monkeypatch.setattr(chat, 'generate_openai_chat_completion', send)
+    monkeypatch.setattr(main, 'process_chat_response', respond)
+    for module in (middleware, chat):
+        monkeypatch.setattr(module, 'resolve_router_model', resolve)
+    for module in (middleware, chat, main):
+        monkeypatch.setattr(module, 'check_model_access', check_access)
+        monkeypatch.setattr(module, 'BYPASS_MODEL_ACCESS_CONTROL', case.get('bypass', False))
+    monkeypatch.setattr(main, 'get_event_emitter', get_emitter)
+    if case.get('start') != 'router':
+        monkeypatch.setattr(middleware, 'process_pipeline_inlet_filter', switch_to_router)
+    if case.get('request_word') or case.get('request_model'):
+        monkeypatch.setattr(middleware, 'ENABLE_FUNCTIONS', True)
+        monkeypatch.setattr(middleware, 'get_filter_functions', filters)
+        monkeypatch.setattr(middleware, 'process_filter_functions', request_filter)
+    if case.get('tether'):
+        monkeypatch.setattr(importlib.import_module('open_webui.utils.models'), 'add_tether_model', add_tether_model)
+        monkeypatch.setattr(chat, 'add_tether_model', add_tether_model)
+    form_data = _base_form_data(
+        case.get('start', 'primary-model'),
+        [{'model_id': case.get('start', 'primary-model'), 'message_id': 'm1'}],
+        stream=False,
+        params={'system': 'chat system'},
+        messages=[{'role': 'system', 'content': 'chat system'}, {'role': 'user', 'content': 'hi'}],
+    )
+    if case.get('saved'):
+        chats_model = importlib.import_module('open_webui.models.chats')
+
+        async def get_chat(_chat_id, *_args, **_kwargs):
+            return chats_model.ChatModel(id='chat-1', user_id='user-1', title='t', chat={}, created_at=0, updated_at=0)
+
+        async def insert_turn(*_args, **_kwargs):
+            return {'currentId': 'm1', 'messages': {}}
+
+        async def no_chat(*_args, **_kwargs):
+            return None
+
+        async def stored_history(*_args):
+            return [
+                {'id': 'u0', 'role': 'user', 'content': 'stored question'},
+                {'id': 'a0', 'role': 'assistant', 'content': 'old answer'},
+                {'id': 'u1', 'role': 'user', 'content': 'hi'},
+            ]
+
+        monkeypatch.setattr(main.Chats, 'get_chat_by_id', get_chat)
+        monkeypatch.setattr(main.Chats, 'insert_chat_turn', insert_turn)
+        monkeypatch.setattr(middleware.Chats, 'get_chat_metadata_by_id', no_chat)
+        monkeypatch.setattr(middleware, 'load_messages_from_db', stored_history)
+        form_data.update(
+            chat_id='chat-1',
+            user_message={'id': 'u1', 'role': 'user', 'content': 'hi'},
+            messages=[{'role': 'system', 'content': 'chat system'}],
+        )
+
+    _run_chat_completion(request, user, form_data)
+
+    sent += [{'model': payload['model'], 'messages': payload['messages']} for payload in wire]
+    model = sent[0]['model'] if sent else None
+    systems = [message['content'] for message in sent[0]['messages'] if message['role'] == 'system'] if sent else None
+    selected = responses[0].get('selected_model_id') if responses and isinstance(responses[0], dict) else None
+    assert (model, systems, selected, errors) == expected
+
+
 def test_inlet_mid_chain_system_reaches_provider_in_place(monkeypatch):
     models_map = {'primary-model': {'id': 'primary-model', 'owned_by': 'openai', 'info': {}}}
     model_infos = {'primary-model': _EntryModelInfo({'system': 'primary system'})}

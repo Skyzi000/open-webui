@@ -11922,6 +11922,79 @@ def test_first_send_recalls_memories_from_the_compacted_history(monkeypatch):
     assert queries[-1] is False
 
 
+@pytest.mark.parametrize('inlet_router', [False, True], ids=['same-model', 'inlet-router'])
+@pytest.mark.parametrize('loop', ['native', 'legacy', 'stateful'])
+def test_continuations_let_the_provider_add_the_routed_model_system(monkeypatch, loop, inlet_router):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    dispatched = []
+
+    async def config_get(key, default=None):
+        values = {'code_interpreter.enable': True, 'code_interpreter.engine': 'pyodide'}
+        return values.get(key, '' if key == 'code_interpreter.prompt_template' else default)
+
+    async def switch_to_router(_request, form_data, _user, _models):
+        form_data['model'] = 'router' if inlet_router else form_data['model']
+        return form_data
+
+    async def legacy_tools(_request, form_data, *_args):
+        return form_data, {}
+
+    async def run_code(_event):
+        return {'stdout': 'ran'}
+
+    _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+    monkeypatch.setattr(middleware, 'process_pipeline_inlet_filter', switch_to_router)
+    monkeypatch.setattr(middleware, 'chat_completion_tools_handler', legacy_tools)
+    monkeypatch.setattr(middleware.Config, 'get', config_get)
+    features = {'code_interpreter': loop == 'legacy'}
+    form_data, metadata, events, state = asyncio.run(
+        _run_payload_leg(
+            middleware,
+            [{'role': 'system', 'content': 'chat system'}, {'role': 'user', 'content': 'question'}],
+            params={'function_calling': 'legacy' if loop == 'legacy' else 'native'},
+            seeded_metadata={'session_id': 'sess', 'features': features},
+            assistant_message_id=None,
+            models={'model': {'id': 'model'}, 'router': {'id': 'router', 'owned_by': 'router'}},
+            extra_form={'features': features},
+        )
+    )
+
+    stream, tools = _adoption_stream_harness(monkeypatch, middleware, summaries=[])
+    monkeypatch.setattr(middleware.Config, 'get', config_get)
+    generate = middleware.generate_chat_completion
+
+    async def record(request, candidate, user, **kwargs):
+        dispatched.append((candidate['model'], kwargs.get('bypass_system_prompt')))
+        return await generate(request, candidate, user, **kwargs)
+
+    monkeypatch.setattr(middleware, 'generate_chat_completion', record)
+    monkeypatch.setattr(middleware, 'ENABLE_RESPONSES_API_STATEFUL', loop == 'stateful')
+    stream['replies'] = [stream['text_response']('done')]
+    metadata['tools'] = tools
+    metadata['params']['tool_approval_mode'] = 'full'
+    selected = {'selected_model_id': 'target', 'strategy': None}
+    if loop == 'native':
+        delta = {'tool_calls': [{'index': 0, 'id': 'call-a', 'function': {'name': 'view_file', 'arguments': '{}'}}]}
+        call = {'choices': [{'delta': delta, 'finish_reason': 'tool_calls'}]}
+    elif loop == 'legacy':
+        call = {'choices': [{'delta': {'content': 'run<code_interpreter type="code">print(1)'}}]}
+    else:
+        item = {'type': 'function_call', 'id': 'fc-a', 'call_id': 'call-a', 'name': 'view_file', 'arguments': '{}'}
+        call = {'type': 'response.completed', 'response': {'id': 'resp-1', 'output': [{**item, 'status': 'completed'}]}}
+    chunks = [selected] if inlet_router else []
+    first = StreamingResponse(
+        [*(f'data: {json.dumps(chunk)}\n\n'.encode() for chunk in [*chunks, call]), b'data: [DONE]\n\n'],
+        media_type='text/event-stream',
+    )
+    ctx = _adoption_stream_ctx(tools, metadata, state)
+    ctx.update(form_data=form_data, events=events, event_emitter=stream['emitter'], event_caller=run_code)
+
+    asyncio.run(middleware.process_chat_response(first, ctx))
+
+    assert [message['content'] for message in form_data['messages'] if message['role'] == 'system'] == ['chat system']
+    assert dispatched == [('target' if inlet_router else 'model', not inlet_router or loop == 'stateful')]
+
+
 def test_legacy_code_interpreter_continuation_sends_again_the_hidden_context_it_folds(monkeypatch):  # noqa: C901
     middleware = importlib.import_module('open_webui.utils.middleware')
     skills_model = importlib.import_module('open_webui.models.skills')
