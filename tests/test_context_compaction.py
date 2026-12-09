@@ -1004,6 +1004,42 @@ def test_internal_ref_reader_executes_before_other_tools_pause(monkeypatch):
     assert output[-1]['output'][0]['text'] == 'catalog'
 
 
+def test_approval_pause_of_a_streamed_reply_saves_its_context_usage(monkeypatch):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    current, tools = _adoption_stream_harness(monkeypatch, middleware, summaries=[])
+    current['replies'] = []
+    saves = []
+    cleared = []
+
+    async def save(_chat_id, _message_id, update, **_kwargs):
+        saves.append(copy.deepcopy(update))
+        return update
+
+    async def clear(_redis, run_id):
+        cleared.append(run_id)
+
+    monkeypatch.setattr(middleware.Chats, 'upsert_message_to_chat_by_id_and_message_id', save)
+    monkeypatch.setattr(middleware, 'clear_response_stream', clear)
+    metadata = {
+        'chat_id': 'chat',
+        'message_id': 'assistant',
+        'user_prompt': 'start',
+        'params': {'tool_approval_mode': 'ask'},
+        'tools': tools,
+    }
+    ctx = _adoption_stream_ctx(tools, metadata)
+    ctx['event_emitter'] = current['emitter']
+    snapshot = {'tokens': 60, 'threshold': 100, 'soft_threshold': None, 'source': 'estimated'}
+    ctx['compaction_state']['context_usage'] = dict(snapshot)
+
+    asyncio.run(middleware.streaming_chat_response_handler(current['tool_response']('call-1', 'view_file'), ctx))
+
+    [pause] = [update for update in saves if update.get('done') is False]
+    assert pause['context_usage'] == snapshot
+    assert [item['status'] for item in pause['output'] if item['type'] == 'function_call'] == ['pending']
+    assert cleared == ['assistant']
+
+
 def test_ref_reader_runs_before_the_approval_pause_of_a_streamed_reply(monkeypatch):
     middleware = importlib.import_module('open_webui.utils.middleware')
     refs = importlib.import_module('open_webui.utils.externalized_refs')
@@ -1127,7 +1163,7 @@ def test_router_uses_selected_target_model_params_before_system_bypass(monkeypat
     target = {'id': 'target', 'owned_by': 'openai'}
     router = {'id': 'router', 'owned_by': 'router', 'info': {}}
 
-    async def resolve_router_model(_model_id, _form_data, _user):
+    async def resolve_router_model(_request, _model_id, _form_data, _user):
         return 'target', None
 
     monkeypatch.setattr(middleware, 'resolve_router_model', resolve_router_model)
@@ -1291,9 +1327,9 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
     async def respond(*_args, **_kwargs):
         return {'status': True}
 
-    async def fake_create_task(_redis, process, id=None, task_id=None):
+    async def fake_create_task(_redis, process, id=None, run_id=None):
         await process
-        return task_id, None
+        return run_id, None
 
     async def fake_event_emitter(*_args, **_kwargs):
         return None
@@ -1317,17 +1353,17 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
     monkeypatch.setattr(main, 'chat_completion_handler', handler)
     monkeypatch.setattr(main, 'build_chat_response_context', build_ctx)
     monkeypatch.setattr(main, 'process_chat_response', respond)
-    monkeypatch.setattr(main, 'create_task', fake_create_task)
+    monkeypatch.setattr(main, 'create_run', fake_create_task)
     monkeypatch.setattr(main, 'get_event_emitter', fake_event_emitter)
-    monkeypatch.setattr(main, 'cleanup_task', fake_create_task)
-    monkeypatch.setattr(main, 'has_active_tasks', fake_event_emitter)
+    monkeypatch.setattr(main, 'cleanup_run', fake_create_task)
+    monkeypatch.setattr(main, 'has_active_runs', fake_event_emitter)
     monkeypatch.setattr(main.Config, 'get', staticmethod(fake_config_get))
     monkeypatch.setattr(main.Models, 'get_model_by_id', staticmethod(get_model))
     monkeypatch.setattr(main, 'check_model_access', fake_access)
     monkeypatch.setattr(main, 'BYPASS_MODEL_ACCESS_CONTROL', False)
     monkeypatch.setattr(main, 'BYPASS_ADMIN_ACCESS_CONTROL', True)
     monkeypatch.setattr(main, 'ENABLE_CUSTOM_MODEL_FALLBACK', True)
-    monkeypatch.setattr(main, 'get_user_id_from_session_pool', lambda session_id: 'user-1')
+    monkeypatch.setattr(main, 'get_user_id_from_session_pool', lambda session_id: asyncio.sleep(0, result='user-1'))
 
     request = SimpleNamespace(
         headers={},
@@ -2046,7 +2082,7 @@ def test_manual_compact_sends_tool_images_only_to_a_summary_model_with_vision(
 
     monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
     monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
-    monkeypatch.setattr(chats_router, 'has_active_tasks', none)
+    monkeypatch.setattr(chats_router, 'has_active_runs', none)
     monkeypatch.setattr(chats_router, 'publish_event', none)
     monkeypatch.setattr(chats_router, 'check_model_access', none)
     monkeypatch.setattr(compaction, '_load_config', load_config)
@@ -2075,6 +2111,100 @@ def test_manual_compact_sends_tool_images_only_to_a_summary_model_with_vision(
     assert result['compacted'] is True
     assert (image in sent[0]) is image_sent
     assert ('[image]' in sent[0]) is not image_sent
+
+
+async def _read_images_as_the_reader(form_data, user=None):
+    for message in form_data['messages']:
+        for part in message['content'] if isinstance(message.get('content'), list) else []:
+            if part.get('type') == 'image_url' and part['image_url']['url'].startswith('/api/'):
+                part['image_url']['url'] = f'data:image/png;base64,{user.id if user else "nobody"}'
+    return form_data
+
+
+def _get_users_among(*known_ids):
+    users = importlib.import_module('open_webui.models.users')
+
+    async def get_users(user_ids, *_args, **_kwargs):
+        return [
+            users.UserModel(
+                id=user_id,
+                role='user',
+                email=f'{user_id}@test',
+                name=user_id,
+                last_active_at=0,
+                updated_at=0,
+                created_at=0,
+            )
+            for user_id in user_ids
+            if user_id in known_ids
+        ]
+
+    return get_users
+
+
+def test_manual_compact_reads_another_users_images_with_their_access(monkeypatch):
+    chats_router = importlib.import_module('open_webui.routers.chats')
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    picture = [{'type': 'image', 'url': '/api/v1/files/picture/content'}]
+    messages = {
+        'u1': {'id': 'u1', 'parentId': None, 'user_id': 'other', 'role': 'user', 'content': 'theirs', 'files': picture},
+        'a1': {'id': 'a1', 'parentId': 'u1', 'user_id': 'other', 'role': 'assistant', 'content': 'nice'},
+        'u2': {'id': 'u2', 'parentId': 'a1', 'user_id': 'user-1', 'role': 'user', 'content': 'mine', 'files': picture},
+    }
+    captured = {}
+
+    async def get_chat(*_args, **_kwargs):
+        return SimpleNamespace(id='chat', current_message_id='u2', chat={})
+
+    async def get_messages(_chat_id):
+        return copy.deepcopy(messages)
+
+    async def load_config():
+        return {'enable': True, 'prompt_template': '', 'transient_patterns': (), 'externalized_refs_enable': False}
+
+    async def none(*_args, **_kwargs):
+        return None
+
+    async def saved(*_args, **_kwargs):
+        return True
+
+    async def generate_summary(*args, **_kwargs):
+        captured['compacted'], captured['recent'] = args[4], args[5]
+        return 'summary'
+
+    monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
+    monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
+    monkeypatch.setattr(chats_router, 'has_active_runs', none)
+    monkeypatch.setattr(chats_router, 'publish_event', none)
+    monkeypatch.setattr(chats_router, 'check_model_access', none)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(compaction.ChatMessages, 'update_context_summary', saved)
+    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+    monkeypatch.setattr(middleware, 'convert_url_images_to_base64', _read_images_as_the_reader)
+    monkeypatch.setattr(middleware.Users, 'get_users_by_user_ids', _get_users_among('other'))
+    request = SimpleNamespace(
+        state=SimpleNamespace(),
+        scope={'type': 'http', 'state': {}},
+        receive=None,
+        app=SimpleNamespace(state=SimpleNamespace(MODELS={'m': {'id': 'm', 'info': {}}}, redis=None)),
+    )
+
+    result = asyncio.run(
+        chats_router.compact_chat_by_id(
+            request, 'chat', chats_router.CompactChatForm(model='m'), SimpleNamespace(id='user-1', role='user'), None
+        )
+    )
+
+    assert result['compacted'] is True
+    assert [message['content'] for message in captured['compacted'] + captured['recent']] == [
+        [
+            {'type': 'text', 'text': 'theirs'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,other'}},
+        ],
+        'nice',
+        [{'type': 'text', 'text': 'mine'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,user-1'}}],
+    ]
+    assert not any('user_id' in message or 'files' in message for message in captured['compacted'] + captured['recent'])
 
 
 def test_manual_compact_nested_tip_only_is_too_short(monkeypatch):
@@ -2368,6 +2498,7 @@ def test_checkpoint_survives_a_later_save_of_a_reply_stored_with_a_null_marker(t
 def test_normalized_checkpoint_survives_interleaved_chat_reconciliation(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
 
+    from sqlalchemy import select
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
     chats_model = importlib.import_module('open_webui.models.chats')
@@ -2443,7 +2574,13 @@ def test_normalized_checkpoint_survives_interleaved_chat_reconciliation(tmp_path
                         db=db,
                     )
                     await db.commit()
-                message = await db.get(chat_messages.ChatMessage, 'chat-message')
+                message = (
+                    await db.execute(
+                        select(chat_messages.ChatMessage.__table__).where(
+                            chat_messages.ChatMessage.id == 'chat-message'
+                        )
+                    )
+                ).first()
                 assert message.content == 'reconciled'
                 assert message.context_summary == 'checkpoint'
                 assert chat_messages.ChatMessages.to_message(message)['contextSummary'] == 'checkpoint'
@@ -3269,6 +3406,78 @@ def test_compaction_before_a_request_folds_every_completed_turn(monkeypatch):
     assert [message['content'] for message in send['messages'][1:]] == ['q3']
 
 
+@pytest.mark.parametrize('compaction_enabled', [False, True], ids=['compaction-off', 'compaction-on'])
+def test_another_users_images_are_read_with_their_access_and_their_files_dropped(monkeypatch, compaction_enabled):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    users = importlib.import_module('open_webui.models.users')
+    picture = [{'type': 'image', 'url': '/api/v1/files/picture/content'}]
+    history = [
+        {'id': 'u0', 'user_id': 'other', 'role': 'user', 'content': 'their photo', 'files': picture},
+        {'id': 'a0', 'parentId': 'u0', 'user_id': 'other', 'role': 'assistant', 'content': 'nice', 'model': 'model'},
+        {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'my photo', 'files': picture},
+    ]
+
+    async def load_config():
+        return _compaction_config(token_threshold=100000, token_cap=100000, soft_trigger_ratio=0)
+
+    async def url_images(form_data, user=None):
+        for message in form_data['messages']:
+            if isinstance(message.get('content'), list):
+                for part in message['content']:
+                    if part.get('type') == 'image_url' and part['image_url']['url'].startswith('/api/'):
+                        part['image_url']['url'] = f'data:image/png;base64,{user.id if user else "nobody"}'
+        return form_data
+
+    async def get_users(user_ids, *_args, **_kwargs):
+        return [
+            users.UserModel(
+                id=user_id,
+                role='user',
+                email=f'{user_id}@test',
+                name=user_id,
+                last_active_at=0,
+                updated_at=0,
+                created_at=0,
+            )
+            for user_id in user_ids
+            if user_id == 'other'
+        ]
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+    _payload_leg_drain(monkeypatch, middleware, {'output': []}, history=history)
+    if compaction_enabled:
+        monkeypatch.setattr(compaction, '_load_config', load_config)
+        monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+    monkeypatch.setattr(middleware, 'convert_url_images_to_base64', url_images)
+    monkeypatch.setattr(middleware.Users, 'get_users_by_user_ids', get_users)
+    monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', noop)
+
+    send, *_ = asyncio.run(
+        _run_payload_leg(
+            middleware,
+            [{'role': 'user', 'content': 'client copy'}],
+            seeded_metadata={'user_message_id': 'u1'},
+            assistant_message_id=None,
+        )
+    )
+
+    user_messages = [message for message in send['messages'] if message['role'] == 'user']
+    assert [message['content'] for message in user_messages] == [
+        [
+            {'type': 'text', 'text': 'their photo'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,other'}},
+        ],
+        [
+            {'type': 'text', 'text': 'my photo'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,user-1'}},
+        ],
+    ]
+    assert not any('user_id' in message or 'files' in message for message in send['messages'])
+
+
 def test_summary_excerpts_keep_every_text_part_and_mark_images(monkeypatch):
     middleware = importlib.import_module('open_webui.utils.middleware')
     history = [
@@ -4041,6 +4250,45 @@ def test_summary_repeats_the_previous_turn_when_the_filter_marks_the_last_questi
     assert read[-1]['content'].startswith('You are performing an AUTO-COMPACTION CHECKPOINT SUMMARY')
 
 
+def test_status_breakdown_counts_every_part_of_the_request_it_measured(monkeypatch):
+    async def add_turn_note(body, __metadata__=None):
+        last = max(index for index, message in enumerate(body['messages']) if message['role'] == 'user')
+        body['messages'].insert(last, {'role': 'system', 'content': 'turn note ' * 40})
+        for message in body['messages']:
+            if compaction.is_summary_message(message):
+                message['content'] = [{'type': 'text', 'text': message['content']}]
+        return body
+
+    middleware, current = _shared_prefix_harness(monkeypatch, request_filter=add_turn_note)
+    recorded = []
+    events = []
+
+    async def record_usage(_chat_id, _message_id, snapshot):
+        recorded.append(copy.deepcopy(snapshot.get('breakdown')))
+
+    async def capture_emitter(*_args, **_kwargs):
+        async def emit(event):
+            events.append(copy.deepcopy(event))
+
+        return emit
+
+    monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', record_usage)
+    monkeypatch.setattr(middleware, 'get_event_emitter', capture_emitter)
+
+    sent, _state = asyncio.run(current['send'](_quiet_config()))
+
+    breakdown = compaction.estimate_send_breakdown(sent)
+    emitted = _usage_breakdowns(events)
+    assert emitted == [breakdown]
+    assert recorded == [breakdown]
+    system = [message for message in sent['messages'] if message['role'] == 'system']
+    assert [message['content'] for message in system] == ['MODEL SYSTEM', 'turn note ' * 40]
+    assert breakdown['system'] == compaction.estimate_body_tokens({'messages': system}) - 3
+    [summary] = [message for message in sent['messages'] if isinstance(message['content'], list)]
+    assert breakdown['summary'] == compaction.estimate_body_tokens({'messages': [summary]}) - 3
+    assert breakdown['tools'] > 0 and breakdown['conversation'] > 0
+
+
 def test_prefetch_is_skipped_when_a_pipeline_leaves_nothing_before_its_cut(monkeypatch):
     middleware, current = _shared_prefix_harness(monkeypatch)
 
@@ -4248,7 +4496,7 @@ def test_summary_request_keeps_the_chat_parameters_but_not_its_output_limits(mon
     _middleware, current = _shared_prefix_harness(monkeypatch, request_filter=cache_key)
 
     async def get_many(*_keys):
-        return {'task.model.params': {'temperature': 0.1, 'max_tokens': 32}}
+        return {'system_model.params': {'temperature': 0.1, 'max_tokens': 32}}
 
     monkeypatch.setattr(compaction.Config, 'get_many', staticmethod(get_many))
     chat_parameters = {
@@ -4426,6 +4674,71 @@ def test_a_history_ref_reads_back_tool_calls_as_they_were_sent(monkeypatch):
     reader = state['externalized_refs']['registry'][middleware.REF_EXEC_TOOL_NAME]['callable']
     ref = re.search(r'<history_ref>(history:[0-9a-f]{64})</history_ref></auto_compaction_context>$', summary).group(1)
     assert asyncio.run(reader(f'cat {ref}')) == expected
+
+
+def test_a_shared_chat_history_ref_is_the_same_whoever_sends(monkeypatch):
+    middleware, current = _shared_prefix_harness(monkeypatch)
+    users = importlib.import_module('open_webui.models.users')
+
+    async def url_images(form_data, user=None):
+        for message in form_data['messages']:
+            for part in message['content'] if isinstance(message.get('content'), list) else []:
+                if part.get('type') == 'image_url' and part['image_url']['url'].startswith('/api/'):
+                    part['image_url']['url'] = 'data:image/png;base64,AA'
+        return form_data
+
+    async def get_users(user_ids, *_args, **_kwargs):
+        return [
+            users.UserModel(
+                id=user_id,
+                role='user',
+                email=f'{user_id}@test',
+                name=user_id,
+                last_active_at=0,
+                updated_at=0,
+                created_at=0,
+            )
+            for user_id in user_ids
+        ]
+
+    monkeypatch.setattr(middleware, 'convert_url_images_to_base64', url_images)
+    monkeypatch.setattr(middleware.Users, 'get_users_by_user_ids', get_users)
+    picture = [{'type': 'image', 'url': '/api/v1/files/picture/content'}]
+
+    current['history'] = [
+        {'id': 'u0', 'parentId': None, 'user_id': 'author-a', 'role': 'user', 'content': 'photo', 'files': picture},
+        {'id': 'a0', 'parentId': 'u0', 'user_id': 'author-a', 'role': 'assistant', 'content': 'nice'},
+        {'id': 'u1', 'parentId': 'a0', 'user_id': 'author-b', 'role': 'user', 'content': 'q', 'contextSummary': 's'},
+        {'id': 'a1', 'parentId': 'u1', 'user_id': 'author-b', 'role': 'assistant', 'content': 'a'},
+        {'id': 'u3', 'parentId': 'a1', 'user_id': 'author-b', 'role': 'user', 'content': 'next'},
+    ]
+
+    def send_as(sender):
+        monkeypatch.setitem(
+            globals(),
+            '_payload_user',
+            lambda: users.UserModel(
+                id=sender,
+                role='user',
+                email=f'{sender}@test',
+                name=sender,
+                last_active_at=0,
+                updated_at=0,
+                created_at=0,
+            ),
+        )
+        sent, state = asyncio.run(current['send'](_quiet_config(soft_trigger_ratio=0)))
+        summary = next(message['content'] for message in sent['messages'] if compaction.is_summary_message(message))
+        ref = re.search(r'<history_ref>(history:[0-9a-f]{64})</history_ref>', summary).group(1)
+        return ref, state['externalized_refs']['registry'][middleware.REF_EXEC_TOOL_NAME]['callable']
+
+    author_ref, author_reader = send_as('author-a')
+    other_ref, other_reader = send_as('author-b')
+
+    assert other_ref == author_ref
+    read = asyncio.run(author_reader(f'cat {author_ref}'))
+    assert 'photo' in read and 'nice' in read
+    assert asyncio.run(other_reader(f'cat {author_ref}')) == read
 
 
 def test_a_separate_summary_model_reads_the_messages_without_tools_or_system(monkeypatch):
@@ -4614,7 +4927,7 @@ def test_compaction_reads_no_attachment_and_leaves_it_on_the_request(monkeypatch
     monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
     monkeypatch.setattr(middleware, 'chat_completion_files_handler', retrieve)
     monkeypatch.setattr(middleware, 'rag_template', rag)
-    monkeypatch.setattr(middleware, 'RAG_SYSTEM_CONTEXT', False)
+    monkeypatch.setattr(middleware, 'RETRIEVAL_SYSTEM_CONTEXT', False)
 
     send, _metadata, _events, _state = asyncio.run(
         _run_payload_leg(
@@ -5452,7 +5765,7 @@ def test_tool_stream_preserves_nested_checkpoint_and_append_only_legs(monkeypatc
         return await real_compact(*args, **kwargs)
 
     monkeypatch.setattr(middleware, 'ENABLE_RESPONSES_API_STATEFUL', False)
-    monkeypatch.setattr(middleware, 'RAG_SYSTEM_CONTEXT', False)
+    monkeypatch.setattr(middleware, 'RETRIEVAL_SYSTEM_CONTEXT', False)
     monkeypatch.setattr(middleware, 'generate_chat_completion', generate)
     monkeypatch.setattr(middleware, 'process_tool_result', process_result)
     monkeypatch.setattr(middleware, 'store_tool_result_image', keep_image)
@@ -5584,7 +5897,7 @@ def _payload_leg_patches(monkeypatch, middleware, *, request_filter=None, refs_r
     monkeypatch.setattr(middleware, 'get_event_emitter', noop)
     monkeypatch.setattr(middleware, 'get_event_call', noop)
     monkeypatch.setattr(middleware, 'get_system_oauth_token', noop)
-    monkeypatch.setattr(middleware, 'get_task_model_id', lambda model_id, *args, **kwargs: model_id)
+    monkeypatch.setattr(middleware, 'get_system_model_id', lambda model_id, *args, **kwargs: model_id)
     if refs_runtime is not None:
 
         async def runtime():
@@ -5627,7 +5940,7 @@ def _payload_leg_drain(monkeypatch, middleware, stored, history=None, seed=None,
         return {}, 'result', None, None
 
     async def load_history(_chat_id, _message_id, _citation_source_ids=None):
-        return list(history)
+        return [{'user_id': 'user-1', **message} for message in history]
 
     async def prepare(messages, _metadata):
         return messages, {'config': {'enable': False}, **(seed or {})}
@@ -5704,8 +6017,13 @@ def _run_payload_leg(
     model = {'id': 'model', 'info': {'meta': {'capabilities': {'file_context': file_context}}}}
     if knowledge is not None:
         model['info']['meta']['knowledge'] = knowledge
-    return middleware.process_chat_payload(
-        request, form_data, SimpleNamespace(id='user-1', role='user'), metadata, model
+    return middleware.process_chat_payload(request, form_data, _payload_user(), metadata, model)
+
+
+def _payload_user():
+    users = importlib.import_module('open_webui.models.users')
+    return users.UserModel(
+        id='user-1', role='user', email='u@test', name='u', last_active_at=0, updated_at=0, created_at=0
     )
 
 
@@ -6524,7 +6842,7 @@ def _stream_leg_patches(monkeypatch, middleware, *, replies, tools, request_filt
 
     monkeypatch.setattr(middleware.Chats, 'get_chat_title_by_id', title)
     monkeypatch.setattr(middleware, 'ENABLE_RESPONSES_API_STATEFUL', False)
-    monkeypatch.setattr(middleware, 'RAG_SYSTEM_CONTEXT', False)
+    monkeypatch.setattr(middleware, 'RETRIEVAL_SYSTEM_CONTEXT', False)
     monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
     socket_main = importlib.import_module('open_webui.socket.main')
     monkeypatch.setattr(socket_main, 'get_event_emitter', noop)
@@ -6677,6 +6995,66 @@ def test_continuation_rounds_keep_canonical_clean_and_marker_once(monkeypatch):
     for messages in current['filter_inputs']:
         assert _marker_count(messages) == 0
     assert _marker_count(ctx['compaction_state']['canonical_body']['messages']) == 0
+
+
+@pytest.mark.parametrize('second_usage', [True, False])
+def test_status_breakdown_stays_with_the_send_its_total_measured(monkeypatch, second_usage):
+    middleware, current = _shared_prefix_harness(monkeypatch)
+    first_send, state = asyncio.run(current['send'](_quiet_config(enable=False)))
+    first = compaction.estimate_send_breakdown(first_send)
+
+    tools = _plain_tools(fetch_result='fetched words ' * 400)
+    stream = _stream_leg_patches(monkeypatch, middleware, replies=[], tools=tools)
+
+    def reply(delta, finish_reason, usage=None):
+        chunk = {'choices': [{'delta': delta, 'finish_reason': finish_reason}], **({'usage': usage} if usage else {})}
+
+        async def chunks():
+            yield f'data: {middleware.JSONCodec.dumps(chunk)}\n\n'.encode()
+            yield b'data: [DONE]\n\n'
+
+        return StreamingResponse(chunks(), media_type='text/event-stream')
+
+    tool_call = {'index': 0, 'id': 'call-a', 'type': 'function', 'function': {'name': 'fetch_url', 'arguments': '{}'}}
+    stream['replies'] = [
+        reply({'content': 'done'}, 'stop', {'prompt_tokens': 900, 'completion_tokens': 5} if second_usage else None)
+    ]
+    metadata = {
+        'chat_id': 'chat',
+        'message_id': 'assistant',
+        'user_prompt': 'client copy',
+        'params': {'tool_approval_mode': 'full'},
+        'tools': tools,
+    }
+    ctx = _stream_leg_ctx(metadata, compaction_enabled=False)
+    ctx['compaction_state'] = state
+    events = []
+    saved = []
+
+    async def emit(event):
+        events.append(copy.deepcopy(event))
+
+    async def upsert(_chat_id, _message_id, message):
+        saved.append(copy.deepcopy(message))
+        return {}
+
+    ctx['event_emitter'] = emit
+    monkeypatch.setattr(middleware.Chats, 'upsert_message_to_chat_by_id_and_message_id', upsert)
+
+    asyncio.run(
+        middleware.streaming_chat_response_handler(
+            reply({'tool_calls': [tool_call]}, 'tool_calls', {'prompt_tokens': 50, 'completion_tokens': 5}), ctx
+        )
+    )
+
+    second = compaction.estimate_send_breakdown(stream['sent'][0])
+    assert second['conversation'] > first['conversation']
+    expected = second if second_usage else first
+    breakdowns = _usage_breakdowns(events)
+    assert breakdowns == ([first, second] if second_usage else [first])
+    assert state['context_usage']['tokens'] == (905 if second_usage else 55)
+    assert state['context_usage']['breakdown'] == expected
+    assert [message['context_usage']['breakdown'] for message in saved if 'context_usage' in message][-1] == expected
 
 
 @pytest.mark.parametrize('advanced', [True, False])
@@ -7172,6 +7550,84 @@ def test_stateful_two_round_continuation_keeps_reader(monkeypatch):
     assert registry[refs.REF_EXEC_TOOL_NAME]['callable'] is reader
     assert reader.__externalized_ref_catalog__ is catalog
     assert catalog == entries_after_round1
+
+
+def test_stateful_continuation_breakdown_counts_the_tools_it_sends(monkeypatch):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    refs = importlib.import_module('open_webui.utils.externalized_refs')
+    runs = importlib.import_module('open_webui.runs')
+    tools = _plain_tools(view_result='stateful big output ' * 300)
+    current = _stream_leg_patches(monkeypatch, middleware, replies=[], tools=tools)
+    monkeypatch.setattr(middleware, 'ENABLE_RESPONSES_API_STATEFUL', True)
+    monkeypatch.setattr(runs, 'response_streams', {})
+    monkeypatch.setattr(runs, 'item_runs', {})
+
+    def stream_of(*payloads):
+        async def chunks():
+            for payload in payloads:
+                yield f'data: {middleware.JSONCodec.dumps(payload)}\n\n'.encode()
+            yield b'data: [DONE]\n\n'
+
+        return StreamingResponse(chunks(), media_type='text/event-stream')
+
+    call = {
+        'type': 'function_call',
+        'id': 'fc-call-a',
+        'call_id': 'call-a',
+        'name': 'view_file',
+        'arguments': '{}',
+        'status': 'completed',
+    }
+    current['replies'] = [stream_of(_completed_chunk(1000))]
+    registry = dict(tools)
+    metadata = {
+        'chat_id': 'chat',
+        'message_id': 'assistant',
+        'user_prompt': 'start',
+        'params': {'tool_approval_mode': 'full'},
+        'tools': registry,
+    }
+    state_refs = {'enable': True, 'native': True, 'threshold': 100, 'registry': registry, 'metadata': metadata}
+    ctx = _stream_leg_ctx(metadata, compaction_enabled=False, refs=state_refs)
+    ctx['form_data']['messages'].insert(0, {'role': 'system', 'content': 'policy ' * 50})
+    first = compaction.estimate_send_breakdown(ctx['form_data'])
+    ctx['compaction_state']['send_breakdown'] = first
+    saved = []
+
+    async def upsert(_chat_id, _message_id, update, **_kwargs):
+        saved.append(copy.deepcopy(update))
+        return {}
+
+    monkeypatch.setattr(middleware.Chats, 'upsert_message_to_chat_by_id_and_message_id', upsert)
+
+    asyncio.run(
+        middleware.streaming_chat_response_handler(
+            stream_of({'type': 'response.completed', 'response': {'id': 'resp-1', 'output': [call]}}), ctx
+        )
+    )
+
+    [sent] = current['sent']
+    assert sent['previous_response_id'] == 'resp-1'
+    assert any((tool.get('function') or {}).get('name') == refs.REF_EXEC_TOOL_NAME for tool in sent['tools'])
+    final = next(update for update in reversed(saved) if 'context_usage' in update)
+    message = {'id': 'assistant', 'role': 'assistant', 'content': '', 'done': True, **final}
+    shown = asyncio.run(
+        _chat_route_reader(
+            monkeypatch,
+            lambda: {
+                'chat': {'history': {'currentId': 'assistant', 'messages': {'assistant': copy.deepcopy(message)}}}
+            },
+        )()
+    )['context_usage']
+
+    carried = compaction.estimate_send_breakdown(sent)
+    assert shown['tokens'] == 1000
+    assert shown['breakdown'] == {
+        **first,
+        'conversation': first['conversation'] + carried['conversation'],
+        'tools': carried['tools'],
+    }
+    assert carried['tools'] > 0 and carried['conversation'] > 0 and first['system'] > 0
 
 
 def test_stateful_continuation_returns_the_error_of_a_rejected_call(monkeypatch):
@@ -8276,7 +8732,7 @@ def _adoption_stream_harness(monkeypatch, middleware, *, summaries, existing_mes
     monkeypatch.setattr(middleware.Chats, 'get_message_by_id_and_message_id', get_message)
     monkeypatch.setattr(middleware.Chats, 'get_chat_title_by_id', noop)
     monkeypatch.setattr(middleware, 'ENABLE_RESPONSES_API_STATEFUL', False)
-    monkeypatch.setattr(middleware, 'RAG_SYSTEM_CONTEXT', False)
+    monkeypatch.setattr(middleware, 'RETRIEVAL_SYSTEM_CONTEXT', False)
     monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
     monkeypatch.setattr(compaction, 'estimate_provider_tokens', estimate)
     socket_main = importlib.import_module('open_webui.socket.main')
@@ -8715,9 +9171,22 @@ def test_streamed_usage_replaces_snapshot_tokens_per_response(monkeypatch):
     ]
 
 
+def _without_breakdown(snapshot):
+    return {key: value for key, value in snapshot.items() if key != 'breakdown'}
+
+
+def _usage_breakdowns(emitted):
+    found = [
+        event['data']['context_usage'].get('breakdown')
+        for event in emitted
+        if event.get('type') == 'context_compaction' and 'context_usage' in event.get('data', {})
+    ]
+    return [item for index, item in enumerate(found) if item and (index == 0 or item != found[index - 1])]
+
+
 def _numeric_snapshots(emitted):
     return [
-        event['data']['context_usage']
+        _without_breakdown(event['data']['context_usage'])
         for event in emitted
         if event.get('type') == 'context_compaction' and 'context_usage' in event.get('data', {})
     ]
@@ -8756,7 +9225,7 @@ def test_tool_loop_send_commit_adopts_pending_and_notifies(monkeypatch):
     assert len(current['sent']) == 1
     assert 'pending_context_usage' not in state
     # Estimate call 1 measures 120 (blocking), the adopted candidate lands at 20.
-    assert state['context_usage'] == {
+    assert _without_breakdown(state['context_usage']) == {
         'tokens': 20,
         'threshold': 100,
         'soft_threshold': None,
@@ -9059,7 +9528,7 @@ def test_initial_send_commit_adopts_pending_and_notifies(monkeypatch):
 
     assert state['last_send_body'] is send
     assert 'pending_context_usage' not in state
-    assert state['context_usage'] == {
+    assert _without_breakdown(state['context_usage']) == {
         'tokens': 40,
         'threshold': 100,
         'soft_threshold': None,
@@ -9810,7 +10279,7 @@ def test_fork_carries_embedded_context_usage_snapshots(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(chats_router, 'require_chat_import_permission', permission_granted)
-    monkeypatch.setattr(chats_router, 'has_active_tasks', no_active_tasks)
+    monkeypatch.setattr(chats_router, 'has_active_runs', no_active_tasks)
     monkeypatch.setattr(chats_router, 'publish_event', no_event)
 
     snapshot = {
@@ -10092,7 +10561,7 @@ def test_next_round_usage_does_not_accumulate(monkeypatch):
 
 def _stream_store_harness(monkeypatch):
     middleware = importlib.import_module('open_webui.utils.middleware')
-    tasks = importlib.import_module('open_webui.tasks')
+    tasks = importlib.import_module('open_webui.runs')
     chats_router = importlib.import_module('open_webui.routers.chats')
     current, tools = _adoption_stream_harness(monkeypatch, middleware, summaries=[])
 
@@ -10103,15 +10572,24 @@ def _stream_store_harness(monkeypatch):
         save_calls.append({'context_usage': copy.deepcopy(kwargs.get('context_usage'))})
         return await real_save(redis, task_id, chat_id, message_id, output, **kwargs)
 
+    real_append = tasks.append_response_stream
+
+    async def counting_append(redis, run_id, events, size=0):
+        save_calls.extend(
+            {'context_usage': copy.deepcopy(event['context_usage'])} for event in events if 'context_usage' in event
+        )
+        return await real_append(redis, run_id, events, size)
+
     monkeypatch.setattr(middleware, 'save_response_stream', counting_save)
+    monkeypatch.setattr(middleware, 'append_response_stream', counting_append)
     monkeypatch.setattr(middleware, 'clear_response_stream', tasks.clear_response_stream)
     monkeypatch.setattr(tasks, 'response_streams', {})
-    monkeypatch.setattr(tasks, 'item_tasks', {'chat': ['stream-task']})
+    monkeypatch.setattr(tasks, 'item_runs', {'chat': ['stream-task']})
 
     metadata = {
         'chat_id': 'chat',
         'message_id': 'assistant',
-        'task_id': 'stream-task',
+        'run_id': 'stream-task',
         'user_prompt': 'start',
         'params': {'tool_approval_mode': 'full'},
         'tools': tools,
@@ -10212,7 +10690,7 @@ def test_in_progress_reload_restores_notified_snapshot(monkeypatch):
         try:
             await asyncio.wait_for(parked.wait(), 5)
             streams = copy.deepcopy(await harness['tasks'].get_response_streams_by_chat_id(None, 'chat'))
-            restored = harness['chats_router'].overlay_response_streams(harness['blob'](), streams)
+            restored = harness['chats_router'].apply_response_streams(harness['blob'](), streams)
             return streams, restored, copy.deepcopy(harness['current']['saved'])
         finally:
             release.set()
@@ -10254,7 +10732,7 @@ def test_usage_only_chunk_updates_stream_store_before_wait(monkeypatch):
         try:
             await asyncio.wait_for(parked.wait(), 5)
             streams = copy.deepcopy(await harness['tasks'].get_response_streams_by_chat_id(None, 'chat'))
-            restored = harness['chats_router'].overlay_response_streams(harness['blob'](), streams)
+            restored = harness['chats_router'].apply_response_streams(harness['blob'](), streams)
             return streams, restored, list(harness['save_calls'])
         finally:
             release.set()
@@ -10344,7 +10822,7 @@ def test_overlay_keeps_existing_snapshot_without_stream_value():
         }
     ]
 
-    chats_router.overlay_response_streams(chat_data, streams)
+    chats_router.apply_response_streams(chat_data, streams)
 
     message = chat_data['chat']['history']['messages']['a1']
     assert message['content'] == 'restored'
@@ -10360,7 +10838,7 @@ def test_overlay_keeps_existing_snapshot_without_stream_value():
             'context_usage': None,
         }
     )
-    chats_router.overlay_response_streams(chat_data, streams)
+    chats_router.apply_response_streams(chat_data, streams)
     assert chat_data['chat']['history']['messages']['a1']['context_usage'] == existing
 
 
@@ -10391,7 +10869,7 @@ def test_overlay_copies_stream_snapshot_to_both_message_paths():
         }
     ]
 
-    chats_router.overlay_response_streams(chat_data, streams)
+    chats_router.apply_response_streams(chat_data, streams)
 
     assert chat_data['chat']['history']['messages']['a1']['context_usage'] == snapshot
     assert chat_data['chat']['messages'][0]['context_usage'] == snapshot
@@ -10517,6 +10995,46 @@ def test_batched_body_usage_does_not_add_full_saves(monkeypatch):
         measured = _observe_redis_stream(inner, specs, batch_size=20)
 
     assert len(measured['writes']) == len(control['writes'])
+
+
+def test_usage_that_cannot_be_appended_does_not_save_batched_text_twice(monkeypatch):
+    class UsageRejectingRedis(_RecordingRedis):
+        async def eval(self, script, keys, key, size, line, ttl):
+            if b'context_usage' in line:
+                return 0
+            return await super().eval(script, keys, key, size, line, ttl)
+
+    harness = _stream_store_harness(monkeypatch)
+    middleware = harness['middleware']
+    redis = UsageRejectingRedis()
+    harness['ctx']['request'].app.state.redis = redis
+    harness['metadata']['params']['stream_delta_chunk_size'] = 20
+    monkeypatch.setattr(middleware, 'CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE', 20)
+    specs = [
+        {'choices': [{'delta': {'content': 'A' * 400}, 'finish_reason': None}]},
+        {'choices': [{'delta': {'content': 'B'}, 'finish_reason': None}]},
+        _usage_only_chunk(90),
+    ]
+
+    async def run():
+        response, parked, release = _parked_stream(middleware, specs)
+        running = asyncio.create_task(middleware.streaming_chat_response_handler(response, harness['ctx']))
+        try:
+            await asyncio.wait_for(parked.wait(), 5)
+            await asyncio.sleep(1)
+            return copy.deepcopy(await harness['tasks'].get_response_streams_by_chat_id(redis, 'chat'))
+        finally:
+            running.cancel()
+            try:
+                await running
+            except asyncio.CancelledError:
+                pass
+            release.set()
+
+    streams = asyncio.run(run())
+
+    assert streams[0]['content'] == 'A' * 400 + 'B'
+    assert streams[0]['context_usage']['tokens'] == 90
 
 
 def test_usage_between_snapshots_reaches_the_redis_stream_store(monkeypatch):
@@ -10887,7 +11405,7 @@ def _entry_wait_harness(monkeypatch, tmp_path):
     routing = importlib.import_module('test_chat_routing')
     main = importlib.import_module('open_webui.main')
     middleware = importlib.import_module('open_webui.utils.middleware')
-    tasks = importlib.import_module('open_webui.tasks')
+    tasks = importlib.import_module('open_webui.runs')
     chats_model = importlib.import_module('open_webui.models.chats')
     chat_messages = importlib.import_module('open_webui.models.chat_messages')
 
@@ -10945,10 +11463,10 @@ def _entry_wait_harness(monkeypatch, tmp_path):
     monkeypatch.setattr(main.Chats, 'update_message_context_usage', capturing_snapshot_update)
     monkeypatch.setattr(main, 'publish_event', noop)
     monkeypatch.setattr(main, 'emit_chat_list_event', noop)
-    monkeypatch.setattr(main, 'create_task', tasks.create_task)
-    monkeypatch.setattr(main, 'cleanup_task', tasks.cleanup_task)
-    monkeypatch.setattr(tasks, 'tasks', {})
-    monkeypatch.setattr(tasks, 'item_tasks', {})
+    monkeypatch.setattr(main, 'create_run', tasks.create_run)
+    monkeypatch.setattr(main, 'cleanup_run', tasks.cleanup_run)
+    monkeypatch.setattr(tasks, 'runs', {})
+    monkeypatch.setattr(tasks, 'item_runs', {})
     monkeypatch.setattr(tasks, 'response_streams', {})
     monkeypatch.setattr(
         importlib.import_module('open_webui.utils.subagents'), 'process_pending_internal_messages', noop
@@ -11044,8 +11562,8 @@ def test_initial_wait_and_cancel_keep_confirmed_snapshot(monkeypatch, tmp_path):
             )
 
             result = await run_completion()
-            task_id = result['task_ids'][0]
-            task = tasks.tasks[task_id]
+            task_id = result['run_ids'][0]
+            task = tasks.runs[task_id]
             try:
                 await asyncio.wait_for(entered.wait(), 5)
 
@@ -11058,7 +11576,7 @@ def test_initial_wait_and_cancel_keep_confirmed_snapshot(monkeypatch, tmp_path):
                     'row': await read_row(),
                     'streams': copy.deepcopy(await tasks.get_response_streams_by_chat_id(None, 'entry-review-chat')),
                 }
-                await tasks.stop_task(None, task_id)
+                await tasks.stop_run(None, task_id)
                 await asyncio.sleep(0)
                 after = {
                     'row': await read_row(),
@@ -11085,16 +11603,16 @@ def test_initial_wait_and_cancel_keep_confirmed_snapshot(monkeypatch, tmp_path):
         'source': 'estimated',
     }
     assert notified and notified[-1] == snapshot
-    assert harness['snapshot_calls'] == [{'message_id': 'assistant', 'snapshot': snapshot}], (
-        'the send commit must persist through the dedicated snapshot update'
-    )
+    assert [{**call, 'snapshot': _without_breakdown(call['snapshot'])} for call in harness['snapshot_calls']] == [
+        {'message_id': 'assistant', 'snapshot': snapshot}
+    ], 'the send commit must persist through the dedicated snapshot update'
     assert not any(call['update'].keys() == {'context_usage'} for call in harness['upsert_calls']), (
         'the send commit must not reuse the dual-writing upsert'
     )
 
     for phase in ('before', 'after'):
         message = observed[phase]['row']
-        assert message['context_usage'] == snapshot
+        assert _without_breakdown(message['context_usage']) == snapshot
     assert observed['after']['streams'] == []
 
 
@@ -11123,7 +11641,7 @@ def test_continuation_commit_saves_snapshot_before_provider_wait(monkeypatch):
         try:
             await asyncio.wait_for(entered.wait(), 5)
             streams = copy.deepcopy(await harness['tasks'].get_response_streams_by_chat_id(None, 'chat'))
-            restored = harness['chats_router'].overlay_response_streams(harness['blob'](), streams)
+            restored = harness['chats_router'].apply_response_streams(harness['blob'](), streams)
             return {
                 'streams': streams,
                 'restored': restored,
@@ -11141,12 +11659,180 @@ def test_continuation_commit_saves_snapshot_before_provider_wait(monkeypatch):
         'soft_threshold': None,
         'source': 'estimated',
     }
-    assert result['streams'] and result['streams'][0]['context_usage'] == snapshot
+    assert result['streams'] and _without_breakdown(result['streams'][0]['context_usage']) == snapshot
+    assert result['streams'][0]['context_usage']['breakdown'] == compaction.estimate_send_breakdown(
+        ctx['compaction_state']['last_send_body']
+    )
     message = result['restored']['chat']['history']['messages']['assistant']
-    assert message['context_usage'] == snapshot
+    assert message['context_usage'] == result['streams'][0]['context_usage']
     assert message['output'], 'prior tool output must not be overwritten with an empty list'
     assert any(item.get('type') == 'function_call' for item in message['output'])
     assert result['db_saves'] == 0, 'continuation commits must not add per-round DB writes'
+
+
+def _chat_route_reader(monkeypatch, load_chat):
+    chats_router = importlib.import_module('open_webui.routers.chats')
+
+    async def accessible(_id, _user, db=None):
+        return SimpleNamespace(id='chat', user_id='user-1', chat=load_chat()['chat'])
+
+    async def unchanged(chat):
+        return chat
+
+    async def response(_chat, user=None, db=None):
+        return load_chat()
+
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    async def own_runs(_chat, _user_id, run_ids):
+        return run_ids
+
+    monkeypatch.setattr(chats_router.Chats, 'get_accessible_chat_by_id', accessible)
+    monkeypatch.setattr(importlib.import_module('open_webui.utils.agents.session'), 'ensure_chat_selections', unchanged)
+    monkeypatch.setattr(chats_router, 'shared_chat_response', response)
+    monkeypatch.setattr(chats_router.Chats, 'has_chat_access', allowed)
+    monkeypatch.setattr(chats_router.Chats, 'filter_run_ids_by_user_id', own_runs)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=None)))
+
+    async def read_message():
+        chat = await chats_router.get_chat_by_id('chat', request, user=SimpleNamespace(id='user-1'), db=None)
+        return chat['chat']['history']['messages']['assistant']
+
+    return read_message
+
+
+def _measured_send_reload_harness(monkeypatch):
+    harness = _stream_store_harness(monkeypatch)
+    first = {**harness['confirmed'], 'breakdown': {'system': 3, 'summary': 0, 'conversation': 2, 'tools': 0}}
+    harness['state']['context_usage'] = copy.deepcopy(first)
+    saved = {'id': 'assistant', 'role': 'assistant', 'content': '', 'done': True, 'context_usage': first}
+    chat_data = {
+        'chat': {
+            'history': {'currentId': 'assistant', 'messages': {'assistant': copy.deepcopy(saved)}},
+            'messages': [copy.deepcopy(saved)],
+        }
+    }
+    read_message = _chat_route_reader(monkeypatch, lambda: copy.deepcopy(chat_data))
+    monkeypatch.setattr(compaction, 'estimate_provider_tokens', lambda *_args, **_kwargs: 40)
+
+    async def get_chat():
+        return (await read_message())['context_usage']
+
+    harness['first'] = first
+    harness['get_chat'] = get_chat
+    return harness
+
+
+def _park_continuation_at_provider(monkeypatch, harness):
+    middleware = harness['middleware']
+    real_generate = middleware.generate_chat_completion
+    parked = {'sent': [], 'entered': asyncio.Event(), 'release': asyncio.Event()}
+
+    async def parking_generate(request, candidate, user, **kwargs):
+        parked['sent'].append(copy.deepcopy(candidate))
+        parked['entered'].set()
+        await parked['release'].wait()
+        return await real_generate(request, candidate, user, **kwargs)
+
+    monkeypatch.setattr(middleware, 'generate_chat_completion', parking_generate)
+    harness['current']['replies'] = [harness['current']['text_response']('done')]
+    return parked
+
+
+def test_reload_while_a_continuation_waits_shows_that_sends_total_and_breakdown(monkeypatch):
+    harness = _measured_send_reload_harness(monkeypatch)
+    middleware = harness['middleware']
+
+    async def run():
+        parked = _park_continuation_at_provider(monkeypatch, harness)
+        running = asyncio.create_task(
+            middleware.streaming_chat_response_handler(
+                harness['current']['tool_response']('call-a', 'view_file'), harness['ctx']
+            )
+        )
+        try:
+            await asyncio.wait_for(parked['entered'].wait(), 5)
+            return parked['sent'][0], await harness['get_chat']()
+        finally:
+            parked['release'].set()
+            await asyncio.wait_for(running, 5)
+
+    sent, shown = asyncio.run(run())
+
+    assert shown == {
+        'tokens': 40,
+        'threshold': 100,
+        'soft_threshold': None,
+        'source': 'estimated',
+        'breakdown': compaction.estimate_send_breakdown(sent),
+    }
+    assert shown['breakdown'] != harness['first']['breakdown']
+
+
+def test_stop_after_a_reconnect_saves_the_total_and_breakdown_the_client_shows(monkeypatch):
+    harness = _measured_send_reload_harness(monkeypatch)
+    middleware = harness['middleware']
+    tasks = harness['tasks']
+
+    async def run():
+        parked = _park_continuation_at_provider(monkeypatch, harness)
+        running = asyncio.create_task(
+            middleware.streaming_chat_response_handler(
+                harness['current']['tool_response']('call-a', 'view_file'), harness['ctx']
+            )
+        )
+        monkeypatch.setattr(tasks, 'runs', {'stream-task': running})
+        try:
+            await asyncio.wait_for(parked['entered'].wait(), 5)
+            shown = await harness['get_chat']()
+            await tasks.stop_run(None, 'stream-task')
+            return parked['sent'][0], shown
+        finally:
+            parked['release'].set()
+            await asyncio.gather(running, return_exceptions=True)
+
+    sent, shown = asyncio.run(run())
+
+    assert any(event.get('type') == 'chat:runs:cancel' for event in harness['current']['emitted'])
+    saved = [update['context_usage'] for update in harness['current']['saved'] if 'context_usage' in update]
+    assert saved[-1] == shown
+    assert shown['tokens'] == 40 and shown['breakdown'] == compaction.estimate_send_breakdown(sent)
+
+
+def test_reconnect_after_a_continuation_gets_its_usage_with_its_breakdown(monkeypatch):
+    harness = _measured_send_reload_harness(monkeypatch)
+    middleware = harness['middleware']
+
+    async def run():
+        response, parked, release = _parked_stream(
+            middleware,
+            [{'choices': [{'delta': {'content': 'PART'}, 'finish_reason': None}]}, _usage_only_chunk(90)],
+        )
+        harness['current']['replies'] = [response]
+        running = asyncio.create_task(
+            middleware.streaming_chat_response_handler(
+                harness['current']['tool_response']('call-a', 'view_file'), harness['ctx']
+            )
+        )
+        try:
+            await asyncio.wait_for(parked.wait(), 5)
+            return await harness['get_chat']()
+        finally:
+            release.set()
+            await asyncio.wait_for(running, 5)
+
+    shown = asyncio.run(run())
+
+    assert shown['tokens'] == 90 and shown['source'] == 'usage'
+    assert shown['breakdown'] == compaction.estimate_send_breakdown(harness['current']['sent'][-1])
+    assert shown['breakdown'] != harness['first']['breakdown']
+    updates = [
+        event['data']['context_usage']
+        for event in harness['current']['emitted']
+        if event.get('type') == 'context_compaction' and 'context_usage' in (event.get('data') or {})
+    ]
+    assert shown in updates
 
 
 async def _run_dualwrite_send_commit_leg(monkeypatch, middleware, chats_model, real_upsert, real_snapshot_update):
@@ -11273,12 +11959,14 @@ def test_send_commit_snapshot_does_not_replay_saved_usage(monkeypatch, tmp_path)
                 'soft_threshold': None,
                 'source': 'estimated',
             }
-            assert state['context_usage'] == snapshot
+            assert _without_breakdown(state['context_usage']) == snapshot
             after = await read_rows()
             assert after[3] == before[3], 'the send commit must not replay saved usage'
+            assert state['context_usage']['breakdown'] == compaction.estimate_send_breakdown(state['last_send_body'])
+            snapshot = state['context_usage']
             assert after[4] == {**(before[4] or {}), 'context_usage': snapshot}
             assert after[:3] == before[:3]
-            assert _numeric_snapshots(events) == [snapshot]
+            assert _numeric_snapshots(events) == [_without_breakdown(snapshot)]
             assert not any(call['update'].keys() == {'context_usage'} for call in upsert_calls)
             assert snapshot_calls == [snapshot]
 
@@ -11761,6 +12449,17 @@ def test_mid_turn_adoption_sends_again_the_hidden_context_it_folds(monkeypatch, 
     monkeypatch.setattr(socket_main.sio, 'emit', capture_socket_emit)
     monkeypatch.setattr(middleware.Chats, 'add_message_status_to_chat_by_id_and_message_id', noop)
     monkeypatch.setattr(middleware.Chats, 'get_message_metadata', noop)
+    runs = importlib.import_module('open_webui.runs')
+    monkeypatch.setattr(runs, 'response_streams', {})
+    live_streams = []
+
+    async def capture_stream_then_clear(redis, run_id):
+        live_streams.append(copy.deepcopy(runs.response_streams.get(run_id)))
+        return await runs.clear_response_stream(redis, run_id)
+
+    monkeypatch.setattr(middleware, 'save_response_stream', runs.save_response_stream)
+    monkeypatch.setattr(middleware, 'append_response_stream', runs.append_response_stream)
+    monkeypatch.setattr(middleware, 'clear_response_stream', capture_stream_then_clear)
 
     first_response = stream['tool_response']('call-a', 'view_file')
     stream['replies'] = [stream['tool_response']('call-b', 'view_file'), stream['text_response']('done')]
@@ -11852,6 +12551,18 @@ def test_mid_turn_adoption_sends_again_the_hidden_context_it_folds(monkeypatch, 
         assert identities(output) == identities(saved[: len(output)])
     assert identities(shared_outputs[-1]) == identities(saved)
 
+    assert [identities(stream['output']) for stream in live_streams] == [identities(saved)]
+    breakdowns = _usage_breakdowns(stream['emitted'])
+    assert breakdowns[-1] == compaction.estimate_send_breakdown(stream['sent'][-1])
+    assert breakdowns[-1]['summary'] > 0
+    assert stream['saved'][-1]['context_usage']['breakdown'] == breakdowns[-1]
+    done = [
+        event['data']
+        for event in stream['emitted']
+        if event.get('type') == 'chat:completion' and (event.get('data') or {}).get('done')
+    ]
+    assert done[-1]['context_usage']['breakdown'] == breakdowns[-1]
+
 
 def test_first_send_recalls_memories_from_the_compacted_history(monkeypatch):
     middleware = importlib.import_module('open_webui.utils.middleware')
@@ -11920,6 +12631,87 @@ def test_first_send_recalls_memories_from_the_compacted_history(monkeypatch):
     assert not any(old_question in str(text) for text in _contents(sent['messages']))
     assert astronomy not in [message.get('content') for message in sent['messages'] if message['role'] == 'tool']
     assert queries[-1] is False
+
+
+def test_memory_recalls_in_one_request_share_the_first_decision_and_folder(monkeypatch):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    old_question = 'older question begins ' + 'long observation ' * 900 + 'astronomy ' + 'detail ' * 110 + 'ends'
+    astronomy = '[User Memory]\n- astronomy fact'
+    folder = SimpleNamespace(id='project')
+    recall_folders = []
+    calls = {'enabled': 0, 'folder': 0}
+
+    async def generate_summary(*_args, **_kwargs):
+        return 'summary'
+
+    async def load_config():
+        return _compaction_config(token_threshold=100, token_cap=100)
+
+    async def recall(_request, messages, *_args, sent='', folder=None, **_kwargs):
+        recall_folders.append(folder)
+        query = ' '.join(message['content'] for message in messages if message['role'] == 'user')
+        return astronomy if 'astronomy' in query and '- astronomy fact\n' not in sent else ''
+
+    async def enabled(*_args, **_kwargs):
+        calls['enabled'] += 1
+        return calls['enabled'] == 1
+
+    async def memory_folder(*_args, **_kwargs):
+        calls['folder'] += 1
+        return folder
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+    _payload_leg_drain(
+        monkeypatch,
+        middleware,
+        None,
+        history=[
+            {'id': 'u0', 'role': 'user', 'content': old_question},
+            {
+                'id': 'a0',
+                'parentId': 'u0',
+                'role': 'assistant',
+                'content': 'old answer',
+                'model': 'model',
+                'output': middleware.hidden_tool_result('recall_memories', astronomy),
+            },
+            {'id': 'u1', 'parentId': 'a0', 'role': 'user', 'content': 'astronomy again?'},
+        ],
+    )
+    monkeypatch.setattr(middleware, '_prepare_compaction_or_default', compaction.prepare_compaction_messages)
+    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(
+        compaction,
+        'estimate_provider_tokens',
+        lambda body, **_kwargs: (
+            120 if any('older question' in str(text) for text in _contents(body['messages'])) else 20
+        ),
+    )
+    monkeypatch.setattr(compaction, '_save_checkpoint', noop)
+    monkeypatch.setattr(middleware, 'recall_memories', recall)
+    monkeypatch.setattr(middleware, 'memory_context_enabled', enabled)
+    monkeypatch.setattr(middleware, 'get_memory_folder', memory_folder)
+    monkeypatch.setattr(middleware.Chats, 'update_message_context_usage', noop)
+    features = {'memory': True}
+    sent, *_ = asyncio.run(
+        _run_payload_leg(
+            middleware,
+            [{'role': 'user', 'content': 'client copy'}],
+            seeded_metadata={'user_message_id': 'u1', 'session_id': 'sess', 'features': features},
+            assistant_message_id=None,
+            extra_form={'features': features},
+        )
+    )
+
+    assert not any(old_question in str(text) for text in _contents(sent['messages']))
+    assert astronomy in [message.get('content') for message in sent['messages'] if message['role'] == 'tool']
+    assert calls == {'enabled': 1, 'folder': 1}
+    assert len(recall_folders) == 2
+    assert all(item is folder for item in recall_folders)
 
 
 @pytest.mark.parametrize('inlet_router', [False, True], ids=['same-model', 'inlet-router'])

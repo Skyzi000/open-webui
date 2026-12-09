@@ -138,7 +138,7 @@ def _manual_compact_harness(monkeypatch, chat, messages, compact=None):
 
     monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
     monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
-    monkeypatch.setattr(chats_router, 'has_active_tasks', no_active_tasks)
+    monkeypatch.setattr(chats_router, 'has_active_runs', no_active_tasks)
     if compact is not None:
         monkeypatch.setattr(chats_router, 'compact_chat_branch', compact)
     return SimpleNamespace(

@@ -8,6 +8,7 @@ import {
 	isContextUsageSnapshot,
 	resolveBranchContextLiveState,
 	resolveBranchContextUsage,
+	scaleContextBreakdown,
 	type ContextUsageLiveState,
 	type ContextUsageSnapshot
 } from './contextUsage';
@@ -387,5 +388,24 @@ describe('directContextSummary', () => {
 			})
 		).toBeNull();
 		expect(directContextSummary(null)).toBeNull();
+	});
+});
+
+describe('scaleContextBreakdown', () => {
+	it('counts tokens beyond the measured request, such as the reply, as conversation', () => {
+		expect(
+			scaleContextBreakdown({ system: 100, tools: 50, summary: 50, conversation: 800 }, 2000)
+		).toEqual({ system: 100, tools: 50, summary: 50, conversation: 1800 });
+	});
+
+	it('shrinks every part when the snapshot is smaller than the estimate', () => {
+		expect(
+			scaleContextBreakdown({ system: 100, tools: 50, summary: 50, conversation: 800 }, 500)
+		).toEqual({ system: 50, tools: 25, summary: 25, conversation: 400 });
+	});
+
+	it('shows nothing for parts saved without the conversation share', () => {
+		expect(scaleContextBreakdown({ system: 100, tools: 50, summary: 0 }, 2000)).toBeNull();
+		expect(scaleContextBreakdown(undefined, 2000)).toBeNull();
 	});
 });

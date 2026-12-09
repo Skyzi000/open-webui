@@ -2050,6 +2050,7 @@ async def _completed_turn_provider_messages(
     include_file_context: bool = False,
 ) -> list[dict]:
     from open_webui.utils.middleware import (
+        apply_message_user_access,
         convert_url_images_to_base64,
         get_reasoning_format,
         inject_message_file_images,
@@ -2058,8 +2059,7 @@ async def _completed_turn_provider_messages(
         strip_tool_images,
     )
 
-    def prepare() -> list[dict]:
-        prepared = inject_message_file_images(copy.deepcopy(messages))
+    def prepare(prepared: list[dict]) -> list[dict]:
         for message in prepared:
             if message.get('role') == 'assistant' and isinstance(message.get('output'), list):
                 message['output'] = strip_tool_images(message['output'], model)
@@ -2071,7 +2071,9 @@ async def _completed_turn_provider_messages(
         )
         return sanitize_tool_pairs(prepared)
 
-    prepared = await asyncio.to_thread(prepare)
+    prepared = await asyncio.to_thread(lambda: inject_message_file_images(copy.deepcopy(messages)))
+    await apply_message_user_access([message for message in prepared if 'user_id' in message], user)
+    prepared = await asyncio.to_thread(prepare, prepared)
     return (await convert_url_images_to_base64({'messages': prepared}, user=user))['messages']
 
 
@@ -2390,6 +2392,7 @@ def apply_response_usage_to_context_usage(state: dict, usage: dict | None) -> di
         'threshold': snapshot.get('threshold') if isinstance(snapshot, dict) else None,
         'soft_threshold': snapshot.get('soft_threshold') if isinstance(snapshot, dict) else None,
         'source': 'usage',
+        **({'breakdown': state['send_breakdown']} if state.get('send_breakdown') else {}),
     }
     state['context_usage'] = updated
     return updated
@@ -2521,6 +2524,26 @@ def estimate_body_tokens(body: dict) -> int:
     if extras:
         total += 4 + _serialized_token_count(encoder, extras)
     return total
+
+
+def estimate_send_breakdown(body: dict) -> dict:
+    groups: dict[str, list[dict]] = {'system': [], 'summary': [], 'conversation': []}
+    for message in body.get('messages') or []:
+        if not isinstance(message, dict):
+            continue
+        if message.get('role') == 'system':
+            groups['system'].append(message)
+        elif message.get('role') == 'user' and (get_content_from_message(message) or '').startswith(
+            '<auto_compaction_context>'
+        ):
+            groups['summary'].append(message)
+        else:
+            groups['conversation'].append(message)
+    breakdown = {
+        key: estimate_body_tokens({'messages': messages}) - 3 if messages else 0 for key, messages in groups.items()
+    }
+    breakdown['tools'] = estimate_body_tokens({'messages': [], 'tools': body['tools']}) - 3 if body.get('tools') else 0
+    return breakdown
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -2718,12 +2741,12 @@ async def _generate_summary(
     models = await add_tether_model(request, user, model_id, models)
 
     task_config = await Config.get_many(
-        'task.model.params',
+        'system_model.params',
         'chat.context_compaction.model',
     )
     context_compaction_model = task_config.get('chat.context_compaction.model')
-    task_model_id = context_compaction_model if context_compaction_model in models else model_id
-    if task_model_id not in models:
+    compaction_model_id = context_compaction_model if context_compaction_model in models else model_id
+    if compaction_model_id not in models:
         raise ValueError('No available model for context compaction')
 
     custom_prompt = summary_prompt_template.strip()
@@ -2785,7 +2808,7 @@ async def _generate_summary(
     prompt = await prompt_template(prompt, user)
 
     shared_prefix = (
-        prefix_body is not None and not legacy_transcript_prompt and task_model_id == prefix_body.get('model')
+        prefix_body is not None and not legacy_transcript_prompt and compaction_model_id == prefix_body.get('model')
     )
     if legacy_transcript_prompt:
         summary_messages = [{'role': 'user', 'content': prompt}]
@@ -2814,30 +2837,30 @@ async def _generate_summary(
         # Tools, system prompt and request parameters such as thinking all lead the provider's cached prefix.
         payload = {
             **_shared_prefix_payload(prefix_body),
-            'model': task_model_id,
+            'model': compaction_model_id,
             'messages': summary_messages,
             'stream': False,
             'metadata': summary_metadata,
         }
     else:
-        task_model_params = task_config.get('task.model.params') or {}
-        if not isinstance(task_model_params, dict):
-            task_model_params = {}
-        task_model_params = {
-            key: value for key, value in task_model_params.items() if value is not None and value != ''
+        system_model_params = task_config.get('system_model.params') or {}
+        if not isinstance(system_model_params, dict):
+            system_model_params = {}
+        system_model_params = {
+            key: value for key, value in system_model_params.items() if value is not None and value != ''
         }
-        task_model_params = _inherit_model_max_tokens(task_model_params, models[task_model_id])
+        system_model_params = _inherit_model_max_tokens(system_model_params, models[compaction_model_id])
         payload_messages = _summary_provider_messages(summary_messages)
-        task_capabilities = models[task_model_id].get('info', {}).get('meta', {}).get('capabilities') or {}
-        if task_model_id != model_id and not task_capabilities.get('vision', True):
+        task_capabilities = models[compaction_model_id].get('info', {}).get('meta', {}).get('capabilities') or {}
+        if compaction_model_id != model_id and not task_capabilities.get('vision', True):
             payload_messages = _image_parts_as_text(payload_messages)
         payload = {
-            'model': task_model_id,
+            'model': compaction_model_id,
             'messages': payload_messages,
             'stream': False,
             'metadata': summary_metadata,
         }
-        payload = apply_params_to_form_data(payload, models[task_model_id], task_model_params)
+        payload = apply_params_to_form_data(payload, models[compaction_model_id], system_model_params)
         for key in _SUMMARY_TOOL_KEYS:
             payload.pop(key, None)
     # Keep bypass_system_prompt: the router must not add the model's system prompt; a shared prefix already carries the chat's.

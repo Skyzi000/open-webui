@@ -21,11 +21,12 @@ main = importlib.import_module('open_webui.main')
 middleware = importlib.import_module('open_webui.utils.middleware')
 chat = importlib.import_module('open_webui.utils.chat')
 compaction = importlib.import_module('open_webui.utils.context_compaction')
-tasks_router = importlib.import_module('open_webui.routers.tasks')
+system_model_router = importlib.import_module('open_webui.routers.system_model')
 openai_router = importlib.import_module('open_webui.routers.openai')
 ollama_router = importlib.import_module('open_webui.routers.ollama')
 config_model = importlib.import_module('open_webui.models.config')
 models_model = importlib.import_module('open_webui.models.models')
+users_model = importlib.import_module('open_webui.models.users')
 
 
 class _EntryParams:
@@ -95,9 +96,11 @@ def _install_provider_sink_harness(monkeypatch, model_infos, config_values=None)
     async def respond(*_args, **_kwargs):
         return {'status': True}
 
-    async def fake_create_task(_redis, process, id=None, task_id=None):
+    async def fake_create_task(_redis, process, id=None, run_id=None):
         await process
-        return task_id, None
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+        return run_id, done
 
     async def fake_noop(*_args, **_kwargs):
         return None
@@ -115,10 +118,10 @@ def _install_provider_sink_harness(monkeypatch, model_infos, config_values=None)
     monkeypatch.setattr(chat, 'generate_openai_chat_completion', openai_sink)
     monkeypatch.setattr(main, 'build_chat_response_context', build_ctx)
     monkeypatch.setattr(main, 'process_chat_response', respond)
-    monkeypatch.setattr(main, 'create_task', fake_create_task)
+    monkeypatch.setattr(main, 'create_run', fake_create_task)
     monkeypatch.setattr(main, 'get_event_emitter', fake_noop)
-    monkeypatch.setattr(main, 'cleanup_task', fake_create_task)
-    monkeypatch.setattr(main, 'has_active_tasks', fake_noop)
+    monkeypatch.setattr(main, 'cleanup_run', fake_create_task)
+    monkeypatch.setattr(main, 'has_active_runs', fake_noop)
     monkeypatch.setattr(main.Config, 'get', staticmethod(config_get))
     monkeypatch.setattr(main.Models, 'get_model_by_id', staticmethod(get_model))
     monkeypatch.setattr(main, 'check_model_access', fake_noop)
@@ -126,7 +129,7 @@ def _install_provider_sink_harness(monkeypatch, model_infos, config_values=None)
     monkeypatch.setattr(main, 'BYPASS_ADMIN_ACCESS_CONTROL', True)
     monkeypatch.setattr(main, 'ENABLE_CUSTOM_MODEL_FALLBACK', True)
     monkeypatch.setattr(middleware.Config, 'get_many', staticmethod(get_many))
-    monkeypatch.setattr(main, 'get_user_id_from_session_pool', lambda session_id: 'user-1')
+    monkeypatch.setattr(main, 'get_user_id_from_session_pool', lambda session_id: asyncio.sleep(0, result='user-1'))
 
     request = SimpleNamespace(
         headers={},
@@ -134,7 +137,9 @@ def _install_provider_sink_harness(monkeypatch, model_infos, config_values=None)
         state=SimpleNamespace(internal=False),
         app=SimpleNamespace(state=SimpleNamespace(MODELS={}, redis=None)),
     )
-    user = SimpleNamespace(id='user-1', role='admin', email='u@test', name='u')
+    user = users_model.UserModel(
+        id='user-1', role='admin', email='u@test', name='u', last_active_at=0, updated_at=0, created_at=0
+    )
     return captured, request, user, seen_keys
 
 
@@ -587,7 +592,7 @@ def test_router_target_system_reaches_provider(monkeypatch, case, expected):  # 
             return {'choices': [{'message': {'content': 'ok'}}]}
         return await send_to_openai(request=request, form_data=form_data, user=user)
 
-    async def resolve(_model_id, form_data, _user):
+    async def resolve(_request, _model_id, form_data, _user):
         if case.get('tether'):
             return 'tether-target', None
         texts = ' '.join(str(message.get('content')) for message in form_data['messages'])
@@ -663,8 +668,8 @@ def test_router_target_system_reaches_provider(monkeypatch, case, expected):  # 
         async def insert_turn(*_args, **_kwargs):
             return {'currentId': 'm1', 'messages': {}}
 
-        async def no_chat(*_args, **_kwargs):
-            return None
+        async def allow_chat(*_args, **_kwargs):
+            return True
 
         async def stored_history(*_args):
             return [
@@ -675,7 +680,8 @@ def test_router_target_system_reaches_provider(monkeypatch, case, expected):  # 
 
         monkeypatch.setattr(main.Chats, 'get_chat_by_id', get_chat)
         monkeypatch.setattr(main.Chats, 'insert_chat_turn', insert_turn)
-        monkeypatch.setattr(middleware.Chats, 'get_chat_metadata_by_id', no_chat)
+        monkeypatch.setattr(middleware.Chats, 'get_chat_metadata_by_id', get_chat)
+        monkeypatch.setattr(main.Chats, 'has_chat_access', allow_chat)
         monkeypatch.setattr(middleware, 'load_messages_from_db', stored_history)
         form_data.update(
             chat_id='chat-1',
@@ -729,15 +735,15 @@ def test_inlet_mid_chain_system_reaches_provider_in_place(monkeypatch):
 
 
 def test_rag_context_joins_latest_user_before_trailing_system(monkeypatch):
-    async def config_get(_key, default=None):
-        return 'template'
+    async def config_get(key, default=None):
+        return None if key == 'rag.chunk_size' else 'template'
 
     async def rag(_template, context, query):
         return f'<context>{context.strip()}</context> for {query}'
 
     monkeypatch.setattr(middleware.Config, 'get', config_get)
     monkeypatch.setattr(middleware, 'rag_template', rag)
-    monkeypatch.setattr(middleware, 'RAG_SYSTEM_CONTEXT', False)
+    monkeypatch.setattr(middleware, 'RETRIEVAL_SYSTEM_CONTEXT', False)
 
     messages = asyncio.run(
         middleware.apply_source_context_to_messages(
@@ -783,11 +789,11 @@ def test_tool_selection_prompt_drops_latest_user_before_trailing_system(monkeypa
         return {'choices': [{'message': {'content': ''}}]}
 
     async def get_many(*_args, **_kwargs):
-        return {'task.tools.prompt_template': '{{TOOLS}}'}
+        return {'system_model.tools.prompt_template': '{{TOOLS}}'}
 
     monkeypatch.setattr(middleware, 'generate_chat_completion', generate)
     monkeypatch.setattr(middleware.Config, 'get_many', get_many)
-    monkeypatch.setattr(middleware, 'get_task_model_id', lambda *_args, **_kwargs: 'task')
+    monkeypatch.setattr(middleware, 'get_system_model_id', lambda *_args, **_kwargs: 'task')
     body = {
         'model': 'model',
         'messages': [
@@ -1062,7 +1068,7 @@ def test_new_router_chat_answers_and_titles_with_the_selected_model(monkeypatch)
     titled = []
     title_done = asyncio.Event()
 
-    async def resolve_router_model(_model_id, _form_data, _user):
+    async def resolve_router_model(_request, _model_id, _form_data, _user):
         return 'target-model', None
 
     async def generate_title(ctx):
@@ -1281,7 +1287,7 @@ class _WireSink:
 
 def _install_task_wire_harness(monkeypatch, *, model_params=None, task_params=None, api_type='chat'):
     sink = _WireSink(
-        values={'task.model.params': copy.deepcopy(task_params or {})},
+        values={'system_model.params': copy.deepcopy(task_params or {})},
         model_params=model_params,
         api_type=api_type,
     )
@@ -1289,7 +1295,7 @@ def _install_task_wire_harness(monkeypatch, *, model_params=None, task_params=No
     monkeypatch.setattr(config_model.Config, 'get', staticmethod(sink.get_config))
     monkeypatch.setattr(config_model.Config, 'get_many', staticmethod(sink.get_many))
     monkeypatch.setattr(models_model.Models, 'get_model_by_id', staticmethod(sink.get_model))
-    monkeypatch.setattr(tasks_router, 'process_pipeline_inlet_filter', _task_pipeline_passthrough)
+    monkeypatch.setattr(system_model_router, 'process_pipeline_inlet_filter', _task_pipeline_passthrough)
     monkeypatch.setattr(openai_router, 'check_model_access', sink.check_access)
     monkeypatch.setattr(openai_router, 'get_openai_connection', sink.connection)
     monkeypatch.setattr(openai_router, 'get_headers_and_cookies', sink.headers)
@@ -1362,9 +1368,9 @@ def _run_task_generation(kind, request, user, model_id):
         return summary
     body = {'model': model_id, 'messages': messages, 'prompt': 'Please describe the result.'}
     fn = {
-        'title': tasks_router.generate_title,
-        'emoji': tasks_router.generate_emoji,
-        'follow_up': tasks_router.generate_follow_ups,
+        'title': system_model_router.generate_title,
+        'emoji': system_model_router.generate_emoji,
+        'follow_up': system_model_router.generate_follow_ups,
     }[kind]
     result = asyncio.run(fn(request, body, user))
     assert not hasattr(result, 'status_code'), (kind, getattr(result, 'body', None))
@@ -1508,7 +1514,10 @@ def test_continue_context_keeps_temporary_output_and_approved_results(monkeypatc
         yield stored
 
     async def get_chat(*args, **kwargs):
-        return SimpleNamespace(id='saved', user_id=user.id, chat={}, variables=None)
+        return SimpleNamespace(id='saved', user_id=user.id, chat={}, variables=None, meta={})
+
+    async def allow_chat(*args, **kwargs):
+        return True
 
     async def load_history(*args, **kwargs):
         return [{'id': 'u1', 'role': 'user', 'content': 'start'}]
@@ -1529,7 +1538,8 @@ def test_continue_context_keeps_temporary_output_and_approved_results(monkeypatc
     monkeypatch.setattr(main.Chats, 'get_message_by_id_and_message_id', get_message)
     monkeypatch.setattr(main.Chats, 'upsert_message_to_chat_by_id_and_message_id', save)
     monkeypatch.setattr(main.Chats, 'edit_message_output', edit_output)
-    monkeypatch.setattr(main.Chats, 'get_accessible_chat_by_id', get_chat)
+    monkeypatch.setattr(main.Chats, 'get_chat_metadata_by_id', get_chat)
+    monkeypatch.setattr(main.Chats, 'has_chat_access', allow_chat)
     monkeypatch.setattr(middleware, 'execute_tool_call', execute)
     monkeypatch.setattr(middleware, 'load_messages_from_db', load_history)
     monkeypatch.setattr(main, 'build_chat_response_context', build)
@@ -1634,6 +1644,93 @@ def test_main_chat_sends_the_model_system_prompt_once(monkeypatch, owned_by):
 
     assert len(wire) == 1
     assert [message['content'] for message in wire[0]['messages'] if message['role'] == 'system'] == ['MODEL SYSTEM']
+
+
+@pytest.mark.parametrize('texts', [['A', 'B'], ['A', '', 'B'], ['A', '  \n', 'B']])
+@pytest.mark.parametrize(('model_params', 'expected'), [({}, 'A\nB'), ({'system': 'MODEL'}, 'MODEL\nA\nB')])
+def test_main_chat_sends_every_text_block_of_a_split_system_message(monkeypatch, texts, model_params, expected):
+    send_to_openai = chat.generate_openai_chat_completion
+    wire = _install_task_wire_harness(monkeypatch, model_params=model_params)
+    _captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch, {'wire-model': _EntryModelInfo(model_params)}, {'openai.enable': True}
+    )
+    monkeypatch.setattr(chat, 'generate_openai_chat_completion', send_to_openai)
+    request.app.state.MODELS = {
+        'wire-model': {'id': 'wire-model', 'owned_by': 'openai', 'info': {'params': copy.deepcopy(model_params)}}
+    }
+    request.app.state.OPENAI_MODELS = {'wire-model': {'urlIdx': 0}}
+    system = {'role': 'system', 'content': [{'type': 'text', 'text': text} for text in texts]}
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'wire-model',
+            [{'model_id': 'wire-model', 'message_id': 'm1'}],
+            stream=False,
+            messages=[system, {'role': 'user', 'content': 'hi'}],
+        ),
+    )
+
+    assert [message['content'] for message in wire[0]['messages'] if message['role'] == 'system'] == [expected]
+
+
+@pytest.mark.parametrize(
+    ('blocks', 'model_params', 'expected'),
+    [
+        ([{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': ''}], {}, 'A\n\nR'),
+        ([{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': ''}], {'system': 'MODEL'}, 'MODEL\nA\n\nR'),
+        ([{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': ''}, {'type': 'text', 'text': 'B'}], {}, 'A\nB\nR'),
+        (
+            [{'type': 'text', 'text': ' '}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA'}}],
+            {},
+            ' \nR',
+        ),
+        (
+            [{'type': 'text', 'text': ' '}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA'}}],
+            {'system': 'MODEL'},
+            'MODEL\n \nR',
+        ),
+    ],
+)
+def test_main_chat_adds_retrieved_context_to_the_system_blocks_before_joining_them(
+    monkeypatch, blocks, model_params, expected
+):
+    send_to_openai = chat.generate_openai_chat_completion
+    wire = _install_task_wire_harness(monkeypatch, model_params=model_params)
+    _captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch, {'wire-model': _EntryModelInfo(model_params)}, {'openai.enable': True}
+    )
+    monkeypatch.setattr(chat, 'generate_openai_chat_completion', send_to_openai)
+    request.app.state.MODELS = {
+        'wire-model': {'id': 'wire-model', 'owned_by': 'openai', 'info': {'params': copy.deepcopy(model_params)}}
+    }
+    request.app.state.OPENAI_MODELS = {'wire-model': {'urlIdx': 0}}
+
+    async def retrieve(_request, form_data, *_args):
+        return form_data, {'sources': [{'source': {'id': 'doc', 'name': 'doc'}, 'document': ['x'], 'metadata': [{}]}]}
+
+    async def rag(_template, _context, _query):
+        return 'R'
+
+    monkeypatch.setattr(middleware, 'is_file_context_enabled', lambda *_args: True)
+    monkeypatch.setattr(middleware, 'chat_completion_files_handler', retrieve)
+    monkeypatch.setattr(middleware, 'get_source_context', lambda *_args, **_kwargs: 'CONTEXT')
+    monkeypatch.setattr(middleware, 'rag_template', rag)
+    monkeypatch.setattr(middleware, 'RETRIEVAL_SYSTEM_CONTEXT', True)
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'wire-model',
+            [{'model_id': 'wire-model', 'message_id': 'm1'}],
+            stream=False,
+            messages=[{'role': 'system', 'content': copy.deepcopy(blocks)}, {'role': 'user', 'content': 'hi'}],
+        ),
+    )
+
+    assert [message['content'] for message in wire[0]['messages'] if message['role'] == 'system'] == [expected]
 
 
 @pytest.mark.parametrize(
