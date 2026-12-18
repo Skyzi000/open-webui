@@ -91,6 +91,7 @@ def _install_provider_sink_harness(monkeypatch, model_infos, config_values=None)
             {'model': None, 'stream': None, 'stream_options': None, 'params': None},
         )
         entry['ctx_model_id'] = (model or {}).get('id')
+        entry['chat_context_params'] = copy.deepcopy(metadata['chat_context']['params'])
         return {}
 
     async def respond(*_args, **_kwargs):
@@ -203,7 +204,6 @@ def test_fanout_sibling_controls_reach_provider(monkeypatch):
     assert compaction._resolve_token_threshold(80000, 80000, {'params': sibling['params']}) == 32000
 
     assert sibling['params_ref'] is not primary['params_ref']
-    assert sibling['params_ref'] is not request.state.metadata['params']
 
 
 def test_fanout_target_without_values_falls_to_core_defaults(monkeypatch):
@@ -383,12 +383,105 @@ def test_stream_options_rebuilt_per_column(monkeypatch):
     assert captured['m1']['stream_options'] == {'include_usage': True, 'custom': 1}
 
 
+def test_a_column_that_does_not_stream_sends_no_stream_options(monkeypatch):
+    models_map = {
+        'primary-model': {'id': 'primary-model', 'owned_by': 'openai', 'info': {}},
+        'sibling-model': {'id': 'sibling-model', 'owned_by': 'openai', 'info': {}},
+    }
+    model_infos = {
+        'primary-model': _EntryModelInfo({}),
+        'sibling-model': _EntryModelInfo({'stream_response': False}),
+    }
+    captured, request, user, _seen_keys = _install_provider_sink_harness(monkeypatch, model_infos)
+    request.app.state.MODELS = models_map
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'primary-model',
+            [
+                {'model_id': 'primary-model', 'message_id': 'm1'},
+                {'model_id': 'sibling-model', 'message_id': 'm2'},
+            ],
+            stream_options={'custom': 1},
+        ),
+    )
+
+    assert captured['m1']['stream_options'] == {'custom': 1, 'include_usage': True}
+    assert captured['m2']['stream'] is False
+    assert captured['m2']['stream_options'] == '<absent>'
+
+
+@pytest.mark.parametrize(
+    ('column', 'routed_to', 'missing', 'entry', 'stopped'),
+    [
+        ('sibling-model', None, 'sibling-model', {'preset': True}, True),
+        ('sibling-model', None, 'sibling-model', {'info': {'user_id': 'owner'}}, True),
+        ('router-model', 'sibling-model', 'sibling-model', {'preset': True}, True),
+        ('router-model', 'primary-model', 'primary-model', {'preset': True}, True),
+        ('router-model', 'sibling-model', 'router-model', {'info': {'user_id': 'owner'}}, True),
+        ('sibling-model', None, 'sibling-model', {}, False),
+    ],
+)
+def test_a_column_whose_saved_model_is_missing_stops_before_the_provider(
+    monkeypatch, column, routed_to, missing, entry, stopped
+):
+    models_map = {
+        model_id: {
+            'id': model_id,
+            'owned_by': 'router' if model_id == 'router-model' else 'openai',
+            'info': {},
+            **(entry if model_id == missing else {}),
+        }
+        for model_id in ('primary-model', 'sibling-model', 'router-model')
+    }
+    model_infos = {model_id: _EntryModelInfo({}) for model_id in models_map if model_id != missing}
+    captured, request, user, _seen_keys = _install_provider_sink_harness(monkeypatch, model_infos)
+    request.app.state.MODELS = models_map
+    errors = {}
+
+    async def route(_request, _model_id, _form_data, _user):
+        return routed_to, None
+
+    async def emitter_for(metadata, *_args, **_kwargs):
+        async def emit(event):
+            if event.get('type') == 'chat:message:error':
+                errors[metadata['message_id']] = event['data']['error']['content']
+
+        return emit
+
+    monkeypatch.setattr(middleware, 'resolve_router_model', route)
+    monkeypatch.setattr(main, 'get_event_emitter', emitter_for)
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'primary-model',
+            [
+                {'model_id': 'primary-model', 'message_id': 'm1'},
+                {'model_id': column, 'message_id': 'm2'},
+            ],
+        ),
+    )
+
+    assert captured['m1']['model'] == 'primary-model'
+    if stopped:
+        assert 'm2' not in captured
+        assert errors == {'m2': f'Could not resolve saved parameters for model {missing}'}
+    else:
+        assert captured['m2']['model'] == 'sibling-model'
+        assert errors == {}
+
+
 def test_fallback_primary_uses_custom_capabilities_for_include_usage(monkeypatch):
     models_map = {
         'custom-model': {
             'id': 'custom-model',
             'owned_by': 'openai',
             'info': {'meta': {'capabilities': {'usage': True}}},
+            'preset': True,
         },
         'fallback-model': {'id': 'fallback-model', 'owned_by': 'openai', 'info': {}},
     }
@@ -920,6 +1013,86 @@ def test_nonforced_tool_approval_derives_from_target(monkeypatch):
     assert captured['m1']['params']['tool_approval_mode'] == 'full'
 
 
+def test_each_column_passes_its_own_tool_approval_to_later_requests(monkeypatch):
+    models_map = {
+        model_id: {'id': model_id, 'owned_by': 'router' if model_id == 'router-model' else 'openai', 'info': {}}
+        for model_id in ('primary-model', 'sibling-model', 'router-model', 'target-model')
+    }
+    model_infos = {
+        'primary-model': _EntryModelInfo({'tool_approval_mode': 'full'}),
+        'sibling-model': _EntryModelInfo({'tool_approval_mode': 'ask'}),
+        'router-model': _EntryModelInfo({'tool_approval_mode': 'auto'}),
+        'target-model': _EntryModelInfo({'tool_approval_mode': 'full'}),
+    }
+    captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch,
+        model_infos,
+        config_values={'chat.tool_permissions.enable': True, 'chat.tool_permissions.auto.enable': True},
+    )
+    request.app.state.MODELS = models_map
+
+    async def resolve_router_model(_request, _model_id, _form_data, _user):
+        return 'target-model', None
+
+    monkeypatch.setattr(middleware, 'resolve_router_model', resolve_router_model)
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'primary-model',
+            [
+                {'model_id': 'primary-model', 'message_id': 'm1'},
+                {'model_id': 'sibling-model', 'message_id': 'm2'},
+                {'model_id': 'router-model', 'message_id': 'm3'},
+            ],
+        ),
+    )
+
+    assert captured['m3']['model'] == 'target-model'
+    for message_id, mode in (('m1', 'full'), ('m2', 'ask'), ('m3', 'auto')):
+        assert captured[message_id]['params']['tool_approval_mode'] == mode
+        assert captured[message_id]['chat_context_params']['tool_approval_mode'] == mode
+
+
+def test_a_column_takes_its_tool_approval_from_the_saved_model_it_was_checked_against(monkeypatch):
+    models_map = {
+        'primary-model': {'id': 'primary-model', 'owned_by': 'openai', 'info': {}},
+        'sibling-model': {'id': 'sibling-model', 'owned_by': 'openai', 'info': {}, 'preset': True},
+    }
+    model_infos = {
+        'primary-model': _EntryModelInfo({'tool_approval_mode': 'full'}),
+        'sibling-model': _EntryModelInfo({'tool_approval_mode': 'ask'}),
+    }
+    captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch, model_infos, config_values={'chat.tool_permissions.enable': True}
+    )
+    request.app.state.MODELS = models_map
+    sibling_reads = []
+
+    async def flaky_get_model(model_id):
+        if model_id == 'sibling-model':
+            sibling_reads.append(model_id)
+            return model_infos[model_id] if len(sibling_reads) == 1 else None
+        return model_infos.get(model_id)
+
+    monkeypatch.setattr(main.Models, 'get_model_by_id', staticmethod(flaky_get_model))
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'primary-model',
+            [
+                {'model_id': 'primary-model', 'message_id': 'm1'},
+                {'model_id': 'sibling-model', 'message_id': 'm2'},
+            ],
+        ),
+    )
+
+    assert captured['m2']['params']['tool_approval_mode'] == 'ask'
+
+
 def test_tool_approval_request_wins_over_target_model_level(monkeypatch):
     models_map = {
         'primary-model': {'id': 'primary-model', 'owned_by': 'openai', 'info': {}},
@@ -1027,7 +1200,7 @@ def test_tool_approval_forced_by_channel_chat_pins_full(monkeypatch):
 
 def test_single_model_fanout_fallback_does_not_rewrite_message_ids(monkeypatch):
     models_map = {
-        'custom-model': {'id': 'custom-model', 'owned_by': 'openai', 'info': {}},
+        'custom-model': {'id': 'custom-model', 'owned_by': 'openai', 'info': {}, 'preset': True},
         'fallback-model': {'id': 'fallback-model', 'owned_by': 'openai', 'info': {}},
     }
     model_infos = {
@@ -1107,48 +1280,6 @@ def test_new_router_chat_answers_and_titles_with_the_selected_model(monkeypatch)
     assert captured['m1']['model'] == 'target-model'
     assert captured['m1']['system_prompt'] == 'target policy'
     assert titled == [('target-model', {'title_generation': True})]
-
-
-def test_chat_merge_keeps_state_authority_except_per_call_params(monkeypatch):
-    per_call = {'compact_token_threshold': 32000}
-    state_params = {'compact_token_threshold': 80000}
-    form_metadata = {'a': 1, 'b': 2, 'params': per_call}
-    state_metadata = {'b': 9, 'c': 3, 'chat_id': 'chat-1', 'params': state_params}
-    captured = {}
-
-    async def sink(request=None, form_data=None, user=None):
-        captured['metadata'] = form_data['metadata']
-        return {}
-
-    monkeypatch.setattr(chat, 'generate_openai_chat_completion', sink)
-    request = SimpleNamespace(
-        state=SimpleNamespace(metadata=state_metadata),
-        app=SimpleNamespace(state=SimpleNamespace(MODELS={'m': {'id': 'm', 'owned_by': 'openai', 'info': {}}})),
-    )
-    form_data = {
-        'model': 'm',
-        'messages': [],
-        'metadata': form_metadata,
-    }
-
-    asyncio.run(chat.generate_chat_completion(request, form_data, SimpleNamespace(role='admin')))
-
-    merged = captured['metadata']
-    assert list(merged) == ['a', 'b', 'params', 'c', 'chat_id']
-    assert merged['b'] == 9
-    assert merged['c'] == 3
-    assert merged['chat_id'] == 'chat-1'
-    assert merged['params'] is per_call
-
-    captured.clear()
-    second_form = {
-        'model': 'm',
-        'messages': [],
-        'metadata': {'a': 1, 'b': 2},
-    }
-    asyncio.run(chat.generate_chat_completion(request, second_form, SimpleNamespace(role='admin')))
-
-    assert captured['metadata']['params'] is state_params
 
 
 @pytest.mark.parametrize(
@@ -1673,6 +1804,85 @@ def test_main_chat_sends_every_text_block_of_a_split_system_message(monkeypatch,
     )
 
     assert [message['content'] for message in wire[0]['messages'] if message['role'] == 'system'] == [expected]
+
+
+_CACHE_MARK = {'type': 'ephemeral'}
+_HOUR_MARK = {'type': 'ephemeral', 'ttl': '1h'}
+_MARKED_BLOCKS = [{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': 'B', 'cache_control': _CACHE_MARK}]
+
+
+@pytest.mark.parametrize('api_type', ['chat', 'responses'])
+@pytest.mark.parametrize(
+    ('system', 'model_params', 'expected'),
+    [
+        ({'role': 'system', 'content': _MARKED_BLOCKS}, {}, _MARKED_BLOCKS),
+        (
+            {'role': 'system', 'content': _MARKED_BLOCKS},
+            {'system': 'MODEL'},
+            [{'type': 'text', 'text': 'MODEL\nA'}, {'type': 'text', 'text': 'B', 'cache_control': _CACHE_MARK}],
+        ),
+        (
+            {'role': 'system', 'content': 'RULES', 'cache_control': _CACHE_MARK},
+            {'system': 'MODEL'},
+            [{'type': 'text', 'text': 'MODEL\nRULES', 'cache_control': _CACHE_MARK}],
+        ),
+        ({'role': 'system', 'content': _MARKED_BLOCKS, 'cache_control': _HOUR_MARK}, {}, _MARKED_BLOCKS),
+    ],
+)
+def test_main_chat_keeps_cache_marked_system_blocks_after_the_model_prompt(
+    monkeypatch, api_type, system, model_params, expected
+):
+    send_to_openai = chat.generate_openai_chat_completion
+    wire = _install_task_wire_harness(monkeypatch, model_params=model_params, api_type=api_type)
+    _captured, request, user, _seen_keys = _install_provider_sink_harness(
+        monkeypatch, {'wire-model': _EntryModelInfo(model_params)}, {'openai.enable': True}
+    )
+
+    async def gateway(*_args):
+        return 'https://gateway.example/v1', 'wire-placeholder', {'api_type': api_type}
+
+    monkeypatch.setattr(openai_router, 'get_openai_connection', gateway)
+    monkeypatch.setattr(chat, 'generate_openai_chat_completion', send_to_openai)
+    request.app.state.MODELS = {
+        'wire-model': {'id': 'wire-model', 'owned_by': 'openai', 'info': {'params': copy.deepcopy(model_params)}}
+    }
+    request.app.state.OPENAI_MODELS = {'wire-model': {'urlIdx': 0}}
+    later = {'role': 'system', 'content': 'LATER', 'cache_control': _HOUR_MARK}
+    sent_system = copy.deepcopy(system)
+
+    _run_chat_completion(
+        request,
+        user,
+        _base_form_data(
+            'wire-model',
+            [{'model_id': 'wire-model', 'message_id': 'm1'}],
+            stream=False,
+            messages=[sent_system, {'role': 'user', 'content': 'hi'}, copy.deepcopy(later)],
+        ),
+    )
+
+    assert sent_system == system
+    if api_type == 'chat':
+        assert [message['role'] for message in wire[0]['messages']] == ['system', 'user', 'system']
+        assert [message for message in wire[0]['messages'] if message['role'] == 'system'] == [
+            {'role': 'system', 'content': expected},
+            later,
+        ]
+    else:
+        assert [item.get('role') for item in wire[0]['input']] == ['developer', 'user', 'developer']
+        assert [item for item in wire[0]['input'] if item.get('role') == 'developer'] == [
+            {
+                'type': 'message',
+                'role': 'developer',
+                'content': [{**block, 'type': 'input_text'} for block in expected],
+            },
+            {
+                'type': 'message',
+                'role': 'developer',
+                'content': [{'type': 'input_text', 'text': 'LATER'}],
+                'cache_control': _HOUR_MARK,
+            },
+        ]
 
 
 @pytest.mark.parametrize(

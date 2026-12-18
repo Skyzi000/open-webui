@@ -45,6 +45,7 @@ from starsessions.stores.redis import RedisStore
 
 from open_webui.utils.machines import machine_id_of, normalize_machine_id
 from open_webui.config import (
+    BROWSER_SESSION_IDLE_SECONDS,
     BYPASS_ADMIN_ACCESS_CONTROL,
     CACHE_DIR,
     CORS_ALLOW_ORIGIN,
@@ -68,6 +69,7 @@ from open_webui.config import (
     ONEDRIVE_CLIENT_ID_PERSONAL,
     ONEDRIVE_SHAREPOINT_TENANT_ID,
     ONEDRIVE_SHAREPOINT_URL,
+    SAML_IDP_METADATA_URL,
     STATIC_DIR,
     THREAD_POOL_SIZE,
     THREAD_POOL_THREAD_NAME_PREFIX,
@@ -88,6 +90,7 @@ from open_webui.env import (
     DEPLOYMENT_ID,
     ENABLE_AUDIT_ANONYMOUS_REQUESTS,
     ENABLE_AUDIT_GET_REQUESTS,
+    ENABLE_BEARER_SESSIONS,
     ENABLE_COMPRESSION_MIDDLEWARE,
     ENABLE_CUSTOM_MODEL_FALLBACK,
     ENABLE_EASTER_EGGS,
@@ -98,6 +101,7 @@ from open_webui.env import (
     ENABLE_PLUGINS,
     ENABLE_PUBLIC_ACTIVE_USERS_COUNT,
     ENABLE_PYODIDE_FILE_PERSISTENCE,
+    ENABLE_RUNTIMES,
     # SCIM
     ENABLE_SCIM,
     ENABLE_SIGNUP_PASSWORD_CONFIRMATION,
@@ -159,10 +163,12 @@ from open_webui.routers import (
     activity,
     apps,
     analytics,
+    artifacts,
     audio,
     auths,
     automations,
     calendar,
+    canvases,
     channels,
     chats,
     comments,
@@ -183,9 +189,11 @@ from open_webui.routers import (
     notifications,
     ollama,
     openai,
+    pins,
     pipelines,
     prompts,
     retrieval,
+    runtimes,
     scim,
     search,
     skills,
@@ -230,7 +238,7 @@ from open_webui.runs import (
     stop_run,
 )
 from open_webui.utils import logger
-from open_webui.utils.access_control import has_permission
+from open_webui.utils.access_control import get_model_info, has_permission
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.actions import chat_action as chat_action_handler
 from open_webui.utils.asgi_middleware import AppHTTPMiddleware, BrowserCORSMiddleware
@@ -264,14 +272,16 @@ from open_webui.utils.embeddings import generate_embeddings
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.json_response import apply_orjson_http_json
+from open_webui.utils.json_response import apply_jiter_request_json
 from open_webui.utils.logger import start_logger
 from open_webui.utils.middleware import (
     background_tasks_handler,
     build_chat_response_context,
+    get_saved_model_info,
     process_chat_payload,
     process_chat_response,
     publish_chat_failed_event,
+    route_chat_model,
 )
 from open_webui.utils.misc import get_response_error_detail, merge_model_params
 from open_webui.utils.model_ids import strip_provider_model_prefix
@@ -282,7 +292,7 @@ from open_webui.utils.models import (
     get_filtered_models,
 )
 from open_webui.routers.openai import get_tether_model, get_tether_models
-from open_webui.utils.payload import apply_model_controls
+from open_webui.utils.payload import apply_chat_model_params
 from open_webui.utils.oauth import (
     OAuthClientInformationFull,
     OAuthClientManager,
@@ -301,6 +311,7 @@ from open_webui.utils.plugin import install_tool_and_function_dependencies
 from open_webui.utils.recurrence import RecurrenceEvaluationTimeout
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.session_pool import cleanup_response, get_client_timeout, get_session, stream_wrapper
+from open_webui.utils.tether import can_use_tether
 from open_webui.utils.tool_approval import (
     ResolveToolCallForm,
     build_tool_approval_resume_payload,
@@ -354,12 +365,15 @@ class SPAStaticFiles(StaticFiles):
         self, full_path: str, stat_result: os.stat_result, scope: dict, status_code: int = 200
     ) -> Response:
         response = super().file_response(full_path, stat_result, scope, status_code)
+        normalized_path = str(full_path).replace(os.sep, '/')
         if full_path.endswith('.html'):
             # Stale cached HTML references chunks from an older build
             response.headers['Cache-Control'] = 'no-cache'
-        elif '/_app/immutable/' in str(full_path).replace(os.sep, '/'):
+        elif '/_app/immutable/' in normalized_path:
             # Content-hashed build output never changes under the same name
             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        elif '/assets/fonts/' in normalized_path:
+            response.headers['Cache-Control'] = 'public, max-age=604800'
         return response
 
 
@@ -534,7 +548,7 @@ async def lifespan(app: FastAPI):
             log.info('Initializing tool servers...')
             try:
                 await set_tool_servers(mock_request)
-                log.info('Initialized %s tool server(s)', len(app.state.TOOL_SERVERS))
+                log.info('Initialized %s tool server(s)', len(app.state.TOOL_SERVERS or []))
             except Exception as e:
                 log.warning(f'Failed to initialize tool servers at startup: {e}')
 
@@ -589,9 +603,8 @@ async def lifespan(app: FastAPI):
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 
 
-# ENABLE_ORJSON: orjson for request-body parsing and JSONResponse bodies;
-# response_model routes keep FastAPI's Pydantic fast path either way.
-apply_orjson_http_json()
+# ENABLE_JITER: jiter for request-body parsing; responses keep starlette's and FastAPI's own encoders.
+apply_jiter_request_json()
 
 # LICENSE covers this Open WebUI API metadata identifier.
 # Do not alter, remove, obscure, or replace it except as LICENSE permits:
@@ -656,7 +669,7 @@ app.state.OPENAI_MODELS = OPENAI_MODELS
 
 # Tool servers
 
-app.state.TOOL_SERVERS = []
+app.state.TOOL_SERVERS = None
 
 # Machines
 
@@ -810,6 +823,9 @@ app.include_router(channels.router, prefix='/api/v1/channels', tags=['channels']
 app.include_router(chats.router, prefix='/api/v1/chats', tags=['chats'])
 app.include_router(comments.router, prefix='/api/v1/comments', tags=['comments'])
 app.include_router(notes.router, prefix='/api/v1/notes', tags=['notes'])
+app.include_router(canvases.router, prefix='/api/v1/canvases', tags=['canvases'])
+app.include_router(artifacts.router, prefix='/api/v1/artifacts', tags=['artifacts'])
+app.include_router(pins.router, prefix='/api/v1/pins', tags=['pins'])
 app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
 
 
@@ -833,12 +849,20 @@ if ENABLE_ADMIN_ANALYTICS:
     app.include_router(analytics.router, prefix='/api/v1/analytics', tags=['analytics'])
 app.include_router(utils.router, prefix='/api/v1/utils', tags=['utils'])
 app.include_router(machines.router, prefix='/api/v1/machines', tags=['machines'])
+if ENABLE_RUNTIMES:
+    app.include_router(runtimes.router, prefix='/api/v1/runtimes', tags=['runtimes'])
 app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
 app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
 
 # SCIM 2.0 API for identity management
 if ENABLE_SCIM:
     app.include_router(scim.router, prefix='/api/v1/scim/v2', tags=['scim'])
+
+# SAML 2.0 sign-in; imported only when configured, and mounted before /oauth/{provider}/login
+if SAML_IDP_METADATA_URL:
+    from open_webui.routers import saml
+
+    app.include_router(saml.router, prefix='/oauth/saml', tags=['saml'])
 
 
 # Chat Endpoints
@@ -1148,7 +1172,7 @@ async def chat_completion(
 
         model = agent_model or tether_model or request.app.state.MODELS[model_id]
         if tether_model is None:
-            model_info = await Models.get_model_by_id(model_id)
+            model_info = await get_model_info(request, model_id)
             missing_base_model = bool(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
@@ -1185,23 +1209,20 @@ async def chat_completion(
 
         # Read before the fallback below can rebind model to a different one.
         model_capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
+        # A model can turn off its chats' background tasks; capability keys are the task names.
+        if tasks:
+            tasks = {key: value and model_capabilities.get(key, True) for key, value in tasks.items()}
 
-        # Model params: global defaults as base, per-model overrides win
-        default_model_params = copy.deepcopy(await Config.get('models.default_params', {}) or {})
-        model_info_params = merge_model_params(
-            default_model_params,
-            model_info.params.model_dump() if model_info and model_info.params else {},
-        )
-        model_info_params.pop('model_controls', None)
+        default_params = await Config.get('models.default_params', {}) or {}
+        model_params = model_info.params.model_dump() if model_info and model_info.params else {}
         request_params = {key: value for key, value in (form_data.get('params') or {}).items() if value is not None}
+        form_data['params'] = request_params
         model_controls = request_params.pop('model_controls', {})
         if not isinstance(model_controls, dict):
             raise HTTPException(400, 'Model control options must be keyed by model.')
         model_controls = {} if form_data.get('automation_id') else model_controls
         if missing_base_model and model_controls.get(model_id):
             raise HTTPException(400, 'Model control options cannot be applied to the fallback model.')
-        if model_info_params or request_params:
-            form_data['params'] = merge_model_params(model_info_params, request_params)
 
         # Check base model existence for custom models
         if missing_base_model:
@@ -1210,37 +1231,6 @@ async def chat_completion(
             # Update model and form_data so routing uses the fallback model's type
             model = fallback_model
             form_data['model'] = fallback_model['id']
-
-        # Chat Params
-        stream_delta_chunk_size = form_data.get('params', {}).get('stream_delta_chunk_size')
-        reasoning_tags = form_data.get('params', {}).get('reasoning_tags')
-        compact_token_threshold = form_data.get('params', {}).get('compact_token_threshold')
-
-        # Caller's stream surface, stashed before the model-level override below.
-        # Kept in locals only: metadata would expose it to request.state and
-        # filter __metadata__; each fan-out column / sync call gets a fresh
-        # restore so middleware re-derives stream per target.
-        caller_has_stream = 'stream' in form_data
-        caller_stream = form_data.get('stream')
-        caller_has_stream_options = 'stream_options' in form_data
-        caller_stream_options = form_data.get('stream_options')
-
-        # Model Params
-        if model_info_params.get('stream_response') is not None:
-            form_data['stream'] = model_info_params.get('stream_response')
-
-        # Providers only report token counts when asked, so ask on every caller's behalf.
-        if form_data.get('stream') and model_capabilities.get('usage') is not False:
-            form_data['stream_options'] = {**(form_data.get('stream_options') or {}), 'include_usage': True}
-
-        if model_info_params.get('stream_delta_chunk_size'):
-            stream_delta_chunk_size = model_info_params.get('stream_delta_chunk_size')
-
-        if model_info_params.get('reasoning_tags') is not None:
-            reasoning_tags = model_info_params.get('reasoning_tags')
-
-        if model_info_params.get('compact_token_threshold') is not None:
-            compact_token_threshold = model_info_params.get('compact_token_threshold')
 
         # parent_id signals intent:
         #   null   → new chat (root message, no parent)
@@ -1269,6 +1259,14 @@ async def chat_completion(
         if any(str(assistant_message.get('model_id', '')).startswith('agent:') for assistant_message in message_ids):
             if agent_model is None or len(message_ids) != 1 or message_ids[0]['model_id'] != model_id:
                 raise HTTPException(400, 'Use one agent at a time in a conversation')
+
+        # Fail before the chat and its placeholders are written.
+        if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
+            target_model_ids = {assistant_message['model_id'] for assistant_message in message_ids} - {model_id}
+            for target_model_id in target_model_ids:
+                if target_model := request.app.state.MODELS.get(target_model_id):
+                    await check_model_access(user, target_model)
+
         chat_id = form_data.pop('chat_id', None) or ''
         chat_variables = form_data.pop('chat_variables', None)
         existing_chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
@@ -1284,8 +1282,9 @@ async def chat_completion(
         automation_id = form_data.pop('automation_id', None)
         from open_webui.utils.tool_permissions import resolve_tool_approval_mode
 
+        # A route must not change the tool permissions chosen for this chat.
         tool_approval_mode = await resolve_tool_approval_mode(
-            form_data.get('params', {}).get('tool_approval_mode'),
+            {**default_params, **model_params, **request_params}.get('tool_approval_mode'),
             is_channel_chat=chat_id.startswith('channel:'),
         )
         approval_resume = getattr(request.state, 'tool_approval_resume', None)
@@ -1326,19 +1325,6 @@ async def chat_completion(
                 },
                 'chat_variables': copy.deepcopy(chat_variables),
             },
-            'model': model,
-            'params': {
-                'stream_delta_chunk_size': stream_delta_chunk_size,
-                'reasoning_tags': reasoning_tags,
-                'compact_token_threshold': compact_token_threshold,
-                'function_calling': (
-                    form_data.get('params', {}).get('function_calling')
-                    or model_info_params.get('function_calling')
-                    or 'native'
-                ),
-                'tool_approval_mode': tool_approval_mode,
-                'model_controls': model_controls,
-            },
         }
 
         if is_new_chat:
@@ -1371,6 +1357,7 @@ async def chat_completion(
         elif is_new_chat and agent_model:
             initial_title_generation = False  # Still give agent chats a first-message title.
 
+        reload_chat = False
         if metadata.get('chat_id') and user:
             chat_id = metadata['chat_id']
 
@@ -1542,7 +1529,7 @@ async def chat_completion(
                                 [
                                     file_item.get('id')
                                     for file_item in user_message_files
-                                    if file_item.get('type') == 'file'
+                                    if file_item.get('type') in ('file', 'filesystem')
                                 ],
                                 user.id,
                             )
@@ -1616,8 +1603,8 @@ async def chat_completion(
                             for mid, message in turn['messages'].items()
                         }
                         await event_emitter({'type': 'chat:messages', 'data': turn})
-                        if queue and user_message.get('parentId') != parent_id:
-                            await event_emitter({'type': 'chat:reload'})
+                        if (queue and user_message.get('parentId') != parent_id) or metadata.get('automation_id'):
+                            reload_chat = True
                         user_message_id = user_message.get('id')
                         await emit_chat_list_event({**metadata, 'message_id': user_message_id}, chat_id)
                         for message_id, message in turn['messages'].items():
@@ -1665,7 +1652,11 @@ async def chat_completion(
                         await Chats.insert_chat_files(
                             chat_id,
                             user_message.get('id'),
-                            [file.get('id') for file in user_message_files if file.get('type') == 'file'],
+                            [
+                                file.get('id')
+                                for file in user_message_files
+                                if file.get('type') in ('file', 'filesystem')
+                            ],
                             user.id,
                         )
 
@@ -1680,26 +1671,6 @@ async def chat_completion(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
-
-    # model_info_params were resolved for the originally requested model. After
-    # a missing-base fallback the payload routes through the fallback model, so
-    # the resolved params must bind to that routing ID; a plain router request
-    # keeps no binding so the selected sub-model's own params win (Core parity).
-    resolved_params_model_id = fallback_model['id'] if fallback_model is not None else model_id
-    bind_resolved_params = fallback_model is not None or model.get('owned_by') != 'router'
-
-    def _restore_caller_stream(target: dict) -> dict:
-        if caller_has_stream:
-            target['stream'] = caller_stream
-        else:
-            target.pop('stream', None)
-        if caller_has_stream_options:
-            target['stream_options'] = (
-                {**caller_stream_options} if isinstance(caller_stream_options, dict) else caller_stream_options
-            )
-        else:
-            target.pop('stream_options', None)
-        return target
 
     async def continue_assistant_message(message_id, run_id):
         """Mark a continued assistant message as running under its new run, before the run starts."""
@@ -1719,35 +1690,62 @@ async def chat_completion(
                 if agent_model:
                     message['modelName'] = agent_model['name']
 
-    async def process_chat(
-        request,
-        form_data,
-        user,
-        metadata,
-        model,
-        tasks=None,
-        *,
-        resolved_model_id: str | None = None,
-        resolved_model_params: dict | None = None,
-        resolved_model_capabilities: dict | None = None,
-    ):
+    async def process_chat(request, form_data, user, metadata, model, tasks=None):
         error_detail = None
         try:
             try:
-                model_control_args = None
-                target = (
-                    model_info if form_data['model'] == model_id else await Models.get_model_by_id(form_data['model'])
-                )
-                controls = target.params.model_dump().get('model_controls', {}) if target else {}
+                routed = model.get('owned_by') == 'router'
+                if routed:
+                    model = await route_chat_model(request, form_data, user, metadata, model)
+
+                target_params = model_params
+                capabilities = model_capabilities
+                if routed or form_data['model'] != model_id:
+                    target = await get_saved_model_info(
+                        request, form_data['model'], model if routed or metadata['model_id'] != model_id else None
+                    )
+                    target_params = target.params.model_dump() if target and target.params else {}
+
+                controls = target_params.get('model_controls', {})
                 if model.get('agent'):
                     controls = model.get('info', {}).get('params', {}).get('model_controls', {})
-                form_data['params'] = apply_model_controls(
-                    copy.deepcopy(form_data.get('params') or {}),
-                    controls,
-                    model_controls.get(form_data['model'], {}),
-                )
-                # process_chat_payload re-resolves this call's params, so it applies these afterwards.
-                model_control_args = (controls, model_controls.get(form_data['model'], {}))
+
+                # A fallback replaces only the missing base, keeping the requested preset.
+                if routed or metadata['model_id'] != model_id:
+                    capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
+                    if tasks:
+                        tasks = {key: value and capabilities.get(key, True) for key, value in tasks.items()}
+                else:
+                    target_params = model_params
+
+                approval_mode = tool_approval_mode
+                if metadata['model_id'] != model_id:
+                    column = (
+                        target
+                        if metadata['model_id'] == form_data['model']
+                        else await get_saved_model_info(
+                            request, metadata['model_id'], request.app.state.MODELS.get(metadata['model_id'])
+                        )
+                    )
+                    column_params = column.params.model_dump() if column and column.params else {}
+                    approval_mode = await resolve_tool_approval_mode(
+                        {**default_params, **column_params, **request_params}.get('tool_approval_mode'),
+                        is_channel_chat=metadata['chat_id'].startswith('channel:'),
+                    )
+                    metadata['chat_context']['params']['tool_approval_mode'] = approval_mode
+
+                preset = merge_model_params(default_params, target_params)
+                metadata['model'] = model
+                metadata['params'] = {
+                    **apply_chat_model_params(form_data, preset, controls, model_controls.get(form_data['model'], {})),
+                    'tool_approval_mode': approval_mode,
+                    'model_controls': model_controls,
+                }
+                if form_data.get('stream') and capabilities.get('usage') is not False:
+                    form_data['stream_options'] = {**(form_data.get('stream_options') or {}), 'include_usage': True}
+                elif not form_data.get('stream'):
+                    form_data.pop('stream_options', None)
+
                 ctx = None
                 if is_new_chat:
                     await initialize_machine_directory(
@@ -1776,17 +1774,12 @@ async def chat_completion(
                     user,
                     metadata,
                     model,
-                    default_model_params=default_model_params,
-                    request_params=request_params,
-                    resolved_model_id=resolved_model_id,
-                    resolved_model_params=resolved_model_params,
-                    resolved_model_capabilities=resolved_model_capabilities,
-                    model_control_args=model_control_args,
+                    model_params=target_params,
                 )
                 if compaction_state.get('paused'):
                     return {'status': True, 'chat_id': metadata.get('chat_id'), 'paused': True}
                 # Titled after routing, on the model the router picked.
-                if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and model.get('owned_by') == 'router':
+                if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and routed:
                     title_tasks = {TASKS.TITLE_GENERATION: tasks.pop(TASKS.TITLE_GENERATION)}
                     title_ctx = await build_chat_response_context(
                         request, form_data, user, model, metadata, title_tasks, [], {}
@@ -1955,10 +1948,6 @@ async def chat_completion(
             if not assistant_message_id:
                 continue
 
-            # Primary is decided by ID match with the pre-swap requested model —
-            # never by fan-out position or message_id, and never for plain router.
-            is_primary_call = bind_resolved_params and target_model_id == model_id
-
             if fallback_model is not None and target_model_id == model_id:
                 target_model_id = fallback_model['id']
 
@@ -1974,14 +1963,12 @@ async def chat_completion(
             # New replies were saved with their run; a continuation is saved before its run starts.
             await continue_assistant_message(assistant_message_id, assistant_message['meta']['run_id'])
 
-            # Per-model form_data: own model + restored caller stream surface
-            model_form_data = _restore_caller_stream(
-                {
-                    **form_data,
-                    'model': target_model_id,
-                    'metadata': per_model_metadata,
-                }
-            )
+            # Per-model form_data: own model
+            model_form_data = {
+                **form_data,
+                'model': target_model_id,
+                'metadata': per_model_metadata,
+            }
 
             # Resolve the model object for this specific model
             resolved_model = (
@@ -2004,9 +1991,6 @@ async def chat_completion(
                     k: v for k, v in (tasks or {}).items() if k not in (TASKS.TITLE_GENERATION, TASKS.TAGS_GENERATION)
                 }
                 or None,
-                resolved_model_id=resolved_params_model_id if is_primary_call else None,
-                resolved_model_params=model_info_params if is_primary_call else None,
-                resolved_model_capabilities=model_capabilities if is_primary_call else None,
             )
             if is_internal:
                 subagent_results.append(await process)
@@ -2037,6 +2021,8 @@ async def chat_completion(
             if event_emitter:
                 folder_id = metadata.get('folder_id') or await Chats.get_chat_folder_id(chat_id, user.id)
                 await event_emitter({'type': 'chat:active', 'data': {'active': True, 'folder_id': folder_id}})
+                if reload_chat:
+                    await event_emitter({'type': 'chat:reload'})
 
         # Automation chat runs must finish before their caller records success.
         if metadata.get('automation_id'):
@@ -2053,17 +2039,7 @@ async def chat_completion(
         try:
             if metadata['message_id']:
                 await continue_assistant_message(metadata['message_id'], message_ids[0]['meta'].get('run_id'))
-            return await process_chat(
-                request,
-                _restore_caller_stream(dict(form_data)),
-                user,
-                metadata,
-                model,
-                tasks,
-                resolved_model_id=resolved_params_model_id if bind_resolved_params else None,
-                resolved_model_params=model_info_params if bind_resolved_params else None,
-                resolved_model_capabilities=model_capabilities if bind_resolved_params else None,
-            )
+            return await process_chat(request, form_data, user, metadata, model, tasks)
         except HTTPException:
             raise
         except Exception as e:
@@ -2082,9 +2058,8 @@ async def resolve_chat_message_tool_call(
     message_id: str,
     form_data: ResolveToolCallForm,
     user=Depends(get_verified_user),
-    db: AsyncSession = Depends(get_async_session),
 ):
-    resolution = await resolve_tool_call_output(id, message_id, form_data, user, db=db)
+    resolution = await resolve_tool_call_output(id, message_id, form_data, user)
     if resolution['resume'] is None:
         return {'status': True, 'chat_id': id, 'message_id': message_id, 'run_ids': []}
     request.state.tool_approval_resume = (id, message_id, resolution['resume'])
@@ -2219,7 +2194,7 @@ async def generate_messages(
         log.warning('Unable to count Anthropic input tokens for model %s', requested_model, exc_info=True)
 
     model_id = requested_model
-    model_info = await Models.get_model_by_id(model_id)
+    model_info = await get_model_info(request, model_id)
     if model_info and model_info.base_model_id:
         model_id = model_info.base_model_id
 
@@ -2461,12 +2436,7 @@ async def get_app_config(request: Request):
                 detail='Invalid token',
             )
         if data is not None and 'id' in data:
-            try:
-                user = await get_token_user(data, request.app.state.redis)
-            except HTTPException as e:
-                # A deleted or deactivated account gets the public config
-                if e.status_code != status.HTTP_401_UNAUTHORIZED:
-                    raise
+            user = await get_token_user(data, via_cookie=not auth_header)
 
     group_defaults = None
     if user is not None and user.role in ('admin', 'user'):
@@ -2495,6 +2465,8 @@ async def get_app_config(request: Request):
         'channels.encryption.enable',
         'teams.enable',
         'tasks.enable',
+        'canvas.enable',
+        'artifacts.enable',
         'apps.enable',
         'calendar.enable',
         'calendar.subscriptions.enable',
@@ -2527,6 +2499,7 @@ async def get_app_config(request: Request):
         'onedrive.enable',
         'memories.enable',
         'subagents.enable',
+        'tether.enable',
         'skills.lazy_loading.enable',
         'ui.default_models',
         'ui.default_pinned_models',
@@ -2577,8 +2550,11 @@ async def get_app_config(request: Request):
         },
         'features': {
             'slim': USE_SLIM,
-            'auth_sessions': True,
-            'tether': ENABLE_WEBSOCKET_SUPPORT and (UVICORN_WORKERS == 1 or bool(REDIS_URL)),
+            'auth_sessions': ENABLE_BEARER_SESSIONS,
+            'browser_session_idle_timeout': BROWSER_SESSION_IDLE_SECONDS,
+            'tether': ENABLE_WEBSOCKET_SUPPORT
+            and (UVICORN_WORKERS == 1 or bool(REDIS_URL))
+            and (await can_use_tether(user) if user else config.get('tether.enable')),
             # Public: required by login/signup page pre-auth
             'auth': WEBUI_AUTH,
             'auth_trusted_header': bool(WEBUI_AUTH_TRUSTED_EMAIL_HEADER),
@@ -2606,6 +2582,7 @@ async def get_app_config(request: Request):
                     'enable_tools': ENABLE_TOOLS,
                     'enable_functions': ENABLE_FUNCTIONS,
                     'enable_tool_servers': ENABLE_TOOL_SERVERS,
+                    'enable_runtimes': ENABLE_RUNTIMES,
                     'enable_machines': ENABLE_TOOL_SERVERS
                     and any(connection.get('enabled', True) for connection in config.get('machines.connections') or []),
                     'enable_folders': config.get('folders.enable'),
@@ -2613,6 +2590,8 @@ async def get_app_config(request: Request):
                     'enable_channels': config.get('channels.enable'),
                     'enable_teams': config.get('teams.enable'),
                     'enable_tasks': config.get('tasks.enable'),
+                    'enable_canvas': config.get('canvas.enable'),
+                    'enable_artifacts': config.get('artifacts.enable'),
                     'enable_encrypted_channels': config.get('channels.encryption.enable'),
                     'enable_apps': config.get('apps.enable'),
                     'enable_calendar': config.get('calendar.enable'),
@@ -3149,6 +3128,11 @@ async def oauth_client_callback(
     )
 
 
+@app.get('/oauth/{provider}/reauth')
+async def oauth_reauthenticate(provider: str, request: Request):
+    return await oauth_manager.handle_login(request, provider, reauthenticate=True)
+
+
 @app.get('/oauth/{provider}/login')
 async def oauth_login(provider: str, request: Request):
     return await oauth_manager.handle_login(request, provider)
@@ -3350,6 +3334,11 @@ mimetypes.add_type('text/javascript', '.mjs')
 mimetypes.add_type('application/wasm', '.wasm')
 # Python before 3.13 only knows .webp from /etc/mime.types, which the Docker image does not ship
 mimetypes.add_type('image/webp', '.webp')
+
+mimetypes.add_type('font/ttf', '.ttf')
+mimetypes.add_type('font/otf', '.otf')
+mimetypes.add_type('font/woff', '.woff')
+mimetypes.add_type('font/woff2', '.woff2')
 
 # Serve build-time static assets (CSS, JS, images, favicon, etc.)
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')

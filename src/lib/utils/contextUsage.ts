@@ -399,6 +399,35 @@ export const applyContextCompactionEvent = (
 	}
 };
 
+type SummaryMessage = {
+	contextSummary?: string;
+	output?: { id?: string; contextSummary?: string }[];
+};
+
+export const applyContextSummary = (
+	messages: Record<string, SummaryMessage>,
+	messageId: string,
+	status: { summary?: unknown; message_id?: string; output_item_id?: string }
+): boolean => {
+	if (typeof status?.summary !== 'string') {
+		return false;
+	}
+	let applied = false;
+	const summaryTarget = status.message_id ? messages[status.message_id] : undefined;
+	if (summaryTarget) {
+		summaryTarget.contextSummary = status.summary;
+		applied = true;
+	}
+	const reply = status.output_item_id ? messages[messageId] : undefined;
+	const carrier = reply?.output?.find((item) => item?.id === status.output_item_id);
+	if (reply?.output && carrier) {
+		carrier.contextSummary = status.summary;
+		reply.output = [...reply.output];
+		applied = true;
+	}
+	return applied;
+};
+
 export const directContextSummary = (
 	message: Record<string, unknown> | null | undefined
 ): string | null => {

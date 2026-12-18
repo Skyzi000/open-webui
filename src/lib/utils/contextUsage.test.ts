@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
 	applyContextCompactionEvent,
+	applyContextSummary,
 	contextRingState,
 	contextUsagePercent,
 	directContextSummary,
@@ -374,6 +375,21 @@ describe('applyContextCompactionEvent', () => {
 		expect(liveStates['prefetching']).toBe('prefetching');
 		expect(liveStates['ready']).toBe('ready');
 		expect(readySummaries['ready']).toBe('S1');
+	});
+});
+
+describe('applyContextSummary', () => {
+	it('gives the reply a new output list when one of its tool rounds carries the summary', () => {
+		const carrier = { id: 'round', type: 'function_call_output' };
+		const output = [{ id: 'call', type: 'function_call' }, carrier];
+		const messages = { a1: { id: 'a1', output } };
+
+		expect(
+			applyContextSummary(messages, 'a1', { summary: 'Summary', output_item_id: 'round' })
+		).toBe(true);
+
+		expect(messages.a1.output).not.toBe(output);
+		expect(messages.a1.output).toEqual([output[0], { ...carrier, contextSummary: 'Summary' }]);
 	});
 });
 

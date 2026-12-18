@@ -189,7 +189,7 @@
 							<div class=" flex items-center">
 								<span class="relative flex size-1.5">
 									<span
-										class="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"
+										class="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"
 									/>
 									<span class="relative inline-flex size-1.5 rounded-full bg-green-500" />
 								</span>
@@ -260,7 +260,7 @@
 		{#if !selectionOnly && $user?.role === 'admin' && item.model.loaded}
 			<Tooltip
 				content={`${$i18n.t('Eject')}`}
-				className="flex-shrink-0 group-hover/item:opacity-100 group-focus-within/item:opacity-100 opacity-0 "
+				className="flex-shrink-0 group-hover/item:opacity-100 group-focus-within/item:opacity-100 pointer-coarse:opacity-100 opacity-0 "
 			>
 				<button
 					class="focus-ring flex {($settings?.highContrastMode ?? false)

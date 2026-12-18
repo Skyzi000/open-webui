@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { chatId, chatTitle } from '$lib/stores';
@@ -125,11 +126,11 @@
 		renaming = '';
 		if (!title || title === chat.title) return;
 		try {
-			await updateChatById(localStorage.token, chat.id, { title });
+			await updateChatById(getAccessToken(), chat.id, { title });
 			setChatTitle(chat.id, title);
 			if (chat.id === $chatId) chatTitle.set(title);
 			await Promise.all([
-				refreshChatList(localStorage.token, { refreshPinned: true }),
+				refreshChatList(getAccessToken(), { refreshPinned: true }),
 				onTagsChange()
 			]);
 		} catch (error) {
@@ -178,6 +179,12 @@
 
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
+	const toggleColumn = async (id: string, folded: boolean) => {
+		onCollapseColumn?.(id, folded);
+		await tick();
+		document.querySelector<HTMLElement>(`[data-column-toggle="${id}"]`)?.focus();
+	};
+
 	function open(event: MouseEvent, chat: WorkspaceChat) {
 		if ((event.target as Element).closest('a, button, input, [role="menu"]')) return;
 		if (window.getSelection()?.toString()) return;
@@ -213,11 +220,12 @@
 		tabindex={onCollapseColumn ? 0 : undefined}
 		aria-expanded={onCollapseColumn ? true : undefined}
 		aria-label={onCollapseColumn ? $i18n.t('Collapse {{name}}', { name: column.label }) : undefined}
-		on:click={() => onCollapseColumn?.(column.id, false)}
+		data-column-toggle={onCollapseColumn ? column.id : undefined}
+		on:click={() => toggleColumn(column.id, false)}
 		on:keydown={(event) => {
 			if (onCollapseColumn && (event.key === 'Enter' || event.key === ' ')) {
 				event.preventDefault();
-				onCollapseColumn(column.id, false);
+				toggleColumn(column.id, false);
 			}
 		}}
 		draggable={movable(column) && !saving && !loading}
@@ -247,7 +255,8 @@
 		aria-expanded="false"
 		aria-label={$i18n.t('Expand {{name}}', { name: column.label })}
 		title={column.label}
-		on:click={() => onCollapseColumn?.(column.id, true)}
+		data-column-toggle={column.id}
+		on:click={() => toggleColumn(column.id, true)}
 	>
 		{@render groupIcon(column)}
 		<span class="text-xs text-base-700 [writing-mode:vertical-rl] dark:text-base-200"
@@ -361,7 +370,7 @@
 				<span
 					class="mt-1 flex shrink-0 text-base-400 dark:text-base-500"
 					title={$i18n.t('Made by an automation')}
-					aria-label={$i18n.t('Made by an automation')}><Icon name="clock" size={12} /></span
+					aria-label={$i18n.t('Made by an automation')}><Icon name="clock" class="size-3" /></span
 				>
 			{/if}
 		</div>

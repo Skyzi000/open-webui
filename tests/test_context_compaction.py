@@ -1158,128 +1158,6 @@ def test_middleware_compaction_passes_through_without_applying_refs(monkeypatch)
     assert state['checkpoint_history'] is not None
 
 
-def test_router_uses_selected_target_model_params_before_system_bypass(monkeypatch):
-    middleware = importlib.import_module('open_webui.utils.middleware')
-    target = {'id': 'target', 'owned_by': 'openai'}
-    router = {'id': 'router', 'owned_by': 'router', 'info': {}}
-
-    async def resolve_router_model(_request, _model_id, _form_data, _user):
-        return 'target', None
-
-    monkeypatch.setattr(middleware, 'resolve_router_model', resolve_router_model)
-    request = SimpleNamespace(
-        app=SimpleNamespace(state=SimpleNamespace(MODELS={'target': target})),
-        state=SimpleNamespace(direct=False),
-    )
-    captured = None
-
-    class Params:
-        def model_dump(self):
-            return {
-                'system': 'target policy',
-                'temperature': 0.2,
-                'custom_params': {'model_only': 2, 'shared': 'model'},
-            }
-
-    async def get_model(_model_id):
-        return SimpleNamespace(params=Params())
-
-    class StopAfterParams(Exception):
-        pass
-
-    def capture(form_data, _model):
-        nonlocal captured
-        captured = copy.deepcopy(form_data)
-        raise StopAfterParams
-
-    monkeypatch.setattr(middleware.Models, 'get_model_by_id', staticmethod(get_model))
-    monkeypatch.setattr(middleware, 'apply_params_to_form_data', capture)
-
-    with pytest.raises(StopAfterParams):
-        asyncio.run(
-            middleware.process_chat_payload(
-                request,
-                {'model': 'router', 'params': {'system': 'router policy'}, 'messages': []},
-                SimpleNamespace(id='user-1', role='admin'),
-                {'chat_id': ''},
-                router,
-                default_model_params={
-                    'top_p': 0.9,
-                    'custom_params': {'default_only': 1, 'shared': 'default'},
-                },
-                request_params={
-                    'temperature': 0.7,
-                    'custom_params': {'request_only': 3, 'shared': 'request'},
-                },
-            )
-        )
-
-    assert captured['model'] == 'target'
-    assert captured['params'] == {
-        'top_p': 0.9,
-        'system': 'target policy',
-        'temperature': 0.7,
-        'custom_params': {
-            'default_only': 1,
-            'model_only': 2,
-            'request_only': 3,
-            'shared': 'request',
-        },
-    }
-
-
-def test_sync_missing_base_fallback_binds_custom_params_to_fallback_routing_id(monkeypatch):
-    middleware = importlib.import_module('open_webui.utils.middleware')
-    request = SimpleNamespace(
-        app=SimpleNamespace(state=SimpleNamespace(MODELS={})),
-        state=SimpleNamespace(direct=False),
-    )
-    captured = {}
-
-    class FallbackParams:
-        def model_dump(self):
-            return {'system': 'fallback policy', 'temperature': 0.9}
-
-    async def get_model(model_id):
-        assert model_id in ('fallback-model', 'custom-model')
-        return SimpleNamespace(params=FallbackParams())
-
-    class StopAfterParams(Exception):
-        pass
-
-    def capture(form_data, _model):
-        captured.update(copy.deepcopy(form_data))
-        raise StopAfterParams
-
-    monkeypatch.setattr(middleware.Models, 'get_model_by_id', staticmethod(get_model))
-    monkeypatch.setattr(middleware, 'apply_params_to_form_data', capture)
-
-    with pytest.raises(StopAfterParams):
-        asyncio.run(
-            middleware.process_chat_payload(
-                request,
-                {'model': 'fallback-model', 'messages': []},
-                None,
-                {'chat_id': '', 'model_id': 'custom-model'},
-                {'id': 'fallback-model', 'owned_by': 'openai'},
-                default_model_params={},
-                request_params={'temperature': 0.7},
-                resolved_model_id='fallback-model',
-                resolved_model_params={
-                    'system': 'custom policy',
-                    'temperature': 0.1,
-                    'custom_params': {'top_p': '0.8'},
-                },
-            )
-        )
-
-    assert captured['params'] == {
-        'system': 'custom policy',
-        'temperature': 0.7,
-        'custom_params': {'top_p': '0.8'},
-    }
-
-
 class _EntryParams:
     def __init__(self, values):
         self.values = dict(values)
@@ -1297,25 +1175,18 @@ class _EntryModelInfo:
         return self
 
 
+async def _route_to_target_model(_request, _router_id, _form_data, _user):
+    return 'target-model', 'test'
+
+
 def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
     main = importlib.import_module('open_webui.main')
+    middleware = importlib.import_module('open_webui.utils.middleware')
     captured = {}
 
-    async def payload(
-        _request,
-        form_data,
-        _user,
-        metadata,
-        _model,
-        *,
-        default_model_params=None,
-        request_params=None,
-        resolved_model_id=None,
-        resolved_model_params=None,
-        **_kwargs,
-    ):
+    async def payload(_request, form_data, _user, metadata, _model, *, model_params=None):
         # Correlate per column: fan-out columns may share one routing id.
-        captured[metadata['message_id']] = (form_data['model'], resolved_model_id, resolved_model_params)
+        captured[metadata['message_id']] = (form_data['model'], model_params)
         return form_data, metadata, None, {}
 
     async def handler(*_args, **_kwargs):
@@ -1364,6 +1235,7 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
     monkeypatch.setattr(main, 'BYPASS_ADMIN_ACCESS_CONTROL', True)
     monkeypatch.setattr(main, 'ENABLE_CUSTOM_MODEL_FALLBACK', True)
     monkeypatch.setattr(main, 'get_user_id_from_session_pool', lambda session_id: asyncio.sleep(0, result='user-1'))
+    monkeypatch.setattr(middleware, 'resolve_router_model', _route_to_target_model)
 
     request = SimpleNamespace(
         headers={},
@@ -1405,8 +1277,8 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
             {'model_id': 'sibling-model', 'message_id': 'm2'},
         ],
     )
-    assert bound['m1'] == ('primary-model', 'primary-model', {'system': 'primary policy'})
-    assert bound['m2'] == ('sibling-model', None, None)
+    assert bound['m1'] == ('primary-model', {'system': 'primary policy'})
+    assert bound['m2'] == ('sibling-model', {'system': 'sibling policy'})
 
     reordered = run(
         'primary-model',
@@ -1415,11 +1287,11 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
             {'model_id': 'primary-model', 'message_id': 'm2'},
         ],
     )
-    assert reordered['m2'] == ('primary-model', 'primary-model', {'system': 'primary policy'})
-    assert reordered['m1'] == ('sibling-model', None, None)
+    assert reordered['m2'] == ('primary-model', {'system': 'primary policy'})
+    assert reordered['m1'] == ('sibling-model', {'system': 'sibling policy'})
 
     models_map = {
-        'custom-model': {'id': 'custom-model', 'owned_by': 'openai', 'info': {}},
+        'custom-model': {'id': 'custom-model', 'owned_by': 'openai', 'info': {}, 'preset': True},
         'fallback-model': {'id': 'fallback-model', 'owned_by': 'openai', 'info': {}},
     }
     model_infos.clear()
@@ -1436,10 +1308,8 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
             {'model_id': 'fallback-model', 'message_id': 'm2'},
         ],
     )
-    # Custom column routes through the fallback while keeping custom params;
-    # the explicit fallback column re-resolves the fallback's own DB params.
-    assert fallback['m1'] == ('fallback-model', 'fallback-model', {'system': 'custom policy'})
-    assert fallback['m2'] == ('fallback-model', None, None)
+    assert fallback['m1'] == ('fallback-model', {'system': 'custom policy'})
+    assert fallback['m2'] == ('fallback-model', {'system': 'fallback policy'})
 
     models_map = {
         'router-model': {'id': 'router-model', 'owned_by': 'router', 'info': {}},
@@ -1456,27 +1326,15 @@ def test_chat_completion_binds_resolved_params_per_call(monkeypatch):
         'router-model',
         [{'model_id': 'router-model', 'message_id': 'm1'}],
     )
-    assert router['m1'] == ('router-model', None, None)
+    assert router['m1'] == ('target-model', {'system': 'target policy'})
 
 
 def test_chat_completion_sync_leg_binds_fallback_params(monkeypatch):
     main = importlib.import_module('open_webui.main')
     captured = {}
 
-    async def payload(
-        _request,
-        form_data,
-        _user,
-        metadata,
-        _model,
-        *,
-        default_model_params=None,
-        request_params=None,
-        resolved_model_id=None,
-        resolved_model_params=None,
-        **_kwargs,
-    ):
-        captured[form_data['model']] = (resolved_model_id, resolved_model_params)
+    async def payload(_request, form_data, _user, metadata, _model, *, model_params=None):
+        captured[form_data['model']] = model_params
         return form_data, metadata, None, {}
 
     async def handler(*_args, **_kwargs):
@@ -1524,7 +1382,7 @@ def test_chat_completion_sync_leg_binds_fallback_params(monkeypatch):
         app=SimpleNamespace(
             state=SimpleNamespace(
                 MODELS={
-                    'custom-model': {'id': 'custom-model', 'owned_by': 'openai', 'info': {}},
+                    'custom-model': {'id': 'custom-model', 'owned_by': 'openai', 'info': {}, 'preset': True},
                     'fallback-model': {'id': 'fallback-model', 'owned_by': 'openai', 'info': {}},
                 },
                 redis=None,
@@ -1541,52 +1399,7 @@ def test_chat_completion_sync_leg_binds_fallback_params(monkeypatch):
     result = asyncio.run(main.chat_completion(request, form_data, user))
 
     assert result == {'status': True}
-    assert list(captured) == ['fallback-model']
-    assert captured['fallback-model'] == ('fallback-model', {'system': 'custom policy'})
-
-
-def test_fanout_sibling_re_resolves_own_db_params_without_primary_leak(monkeypatch):
-    middleware = importlib.import_module('open_webui.utils.middleware')
-    request = SimpleNamespace(
-        app=SimpleNamespace(state=SimpleNamespace(MODELS={})),
-        state=SimpleNamespace(direct=False),
-    )
-    captured = {}
-
-    class SiblingParams:
-        def model_dump(self):
-            return {'system': 'sibling policy', 'temperature': 0.4}
-
-    async def get_model(model_id):
-        assert model_id == 'sibling-model'
-        return SimpleNamespace(params=SiblingParams())
-
-    class StopAfterParams(Exception):
-        pass
-
-    def capture(form_data, _model):
-        captured.update(copy.deepcopy(form_data))
-        raise StopAfterParams
-
-    monkeypatch.setattr(middleware.Models, 'get_model_by_id', staticmethod(get_model))
-    monkeypatch.setattr(middleware, 'apply_params_to_form_data', capture)
-
-    with pytest.raises(StopAfterParams):
-        asyncio.run(
-            middleware.process_chat_payload(
-                request,
-                {'model': 'sibling-model', 'messages': []},
-                None,
-                {'chat_id': ''},
-                {'id': 'sibling-model', 'owned_by': 'openai'},
-                default_model_params={},
-                request_params={},
-                resolved_model_id=None,
-                resolved_model_params=None,
-            )
-        )
-
-    assert captured['params'] == {'system': 'sibling policy', 'temperature': 0.4}
+    assert captured == {'fallback-model': {'system': 'custom policy'}}
 
 
 def test_canonical_history_projects_core_fields_and_ignores_metadata():
@@ -2033,30 +1846,13 @@ def test_manual_compact_excludes_tip_tool_round_from_summary_input(monkeypatch):
     assert [message.get('tool_call_id') for message in expanded if message.get('role') == 'tool'] == ['call-1']
 
 
-@pytest.mark.parametrize(
-    ('chat_vision', 'summary_model', 'summary_vision', 'image_sent'),
-    [(False, None, None, False), (True, 'summary', False, False), (True, 'summary', True, True)],
-)
-def test_manual_compact_sends_tool_images_only_to_a_summary_model_with_vision(
-    monkeypatch, chat_vision, summary_model, summary_vision, image_sent
-):
+def _compact_through_the_endpoint(monkeypatch, messages, current_id, models, summary_model=None):
     chats_router = importlib.import_module('open_webui.routers.chats')
     chat_module = importlib.import_module('open_webui.utils.chat')
-    image = 'data:image/png;base64,iVBORw0KGgo='
-    messages = _tool_round_tip_messages()
-    messages['a1']['output'] = [
-        {'type': 'function_call', 'call_id': 'shot', 'name': 'screenshot', 'arguments': '{}', 'status': 'completed'},
-        {
-            'type': 'function_call_output',
-            'call_id': 'shot',
-            'output': [{'type': 'input_text', 'text': 'ok'}, {'type': 'input_image', 'image_url': image}],
-            'status': 'completed',
-        },
-    ]
     sent = []
 
     async def get_chat(*_args, **_kwargs):
-        return SimpleNamespace(id='chat', current_message_id='a2', chat={})
+        return SimpleNamespace(id='chat', current_message_id=current_id, chat={})
 
     async def get_messages(_chat_id):
         return copy.deepcopy(messages)
@@ -2077,12 +1873,11 @@ def test_manual_compact_sends_tool_images_only_to_a_summary_model_with_vision(
         return text
 
     async def generate(_request, form_data=None, **_kwargs):
-        sent.append(json.dumps(form_data['messages']))
+        sent.append(form_data['messages'])
         return {'choices': [{'message': {'content': 'summary'}, 'finish_reason': 'stop'}]}
 
     monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
     monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
-    monkeypatch.setattr(chats_router, 'has_active_runs', none)
     monkeypatch.setattr(chats_router, 'publish_event', none)
     monkeypatch.setattr(chats_router, 'check_model_access', none)
     monkeypatch.setattr(compaction, '_load_config', load_config)
@@ -2091,26 +1886,157 @@ def test_manual_compact_sends_tool_images_only_to_a_summary_model_with_vision(
     monkeypatch.setattr(compaction.Config, 'get_many', staticmethod(get_many))
     monkeypatch.setattr(compaction, 'prompt_template', prompt)
     monkeypatch.setattr(chat_module, 'generate_chat_completion', generate)
-    models = {
-        name: {'id': name, 'info': {'meta': {'capabilities': {'vision': vision}}, 'params': {}}}
-        for name, vision in (('m', chat_vision), ('summary', summary_vision))
-    }
     request = SimpleNamespace(
         state=SimpleNamespace(),
         scope={'type': 'http', 'state': {}},
         receive=None,
         app=SimpleNamespace(state=SimpleNamespace(MODELS=models, redis=None)),
     )
+    form = chats_router.CompactChatForm(model='m')
+    user = SimpleNamespace(id='user-1', role='user')
+    return asyncio.run(chats_router.compact_chat_by_id(request, 'chat', form, user, None)), sent
 
-    result = asyncio.run(
-        chats_router.compact_chat_by_id(
-            request, 'chat', chats_router.CompactChatForm(model='m'), SimpleNamespace(id='user-1', role='user'), None
-        )
-    )
+
+@pytest.mark.parametrize(
+    ('chat_vision', 'summary_model', 'summary_vision', 'image_sent'),
+    [(False, None, None, False), (True, 'summary', False, False), (True, 'summary', True, True)],
+)
+def test_manual_compact_sends_tool_images_only_to_a_summary_model_with_vision(
+    monkeypatch, chat_vision, summary_model, summary_vision, image_sent
+):
+    image = 'data:image/png;base64,iVBORw0KGgo='
+    messages = _tool_round_tip_messages()
+    messages['a1']['output'] = [
+        {'type': 'function_call', 'call_id': 'shot', 'name': 'screenshot', 'arguments': '{}', 'status': 'completed'},
+        {
+            'type': 'function_call_output',
+            'call_id': 'shot',
+            'output': [{'type': 'input_text', 'text': 'ok'}, {'type': 'input_image', 'image_url': image}],
+            'status': 'completed',
+        },
+    ]
+    models = {
+        name: {'id': name, 'info': {'meta': {'capabilities': {'vision': vision}}, 'params': {}}}
+        for name, vision in (('m', chat_vision), ('summary', summary_vision))
+    }
+
+    result, sent = _compact_through_the_endpoint(monkeypatch, messages, 'a2', models, summary_model)
 
     assert result['compacted'] is True
-    assert (image in sent[0]) is image_sent
-    assert ('[image]' in sent[0]) is not image_sent
+    assert (image in json.dumps(sent[0])) is image_sent
+    assert ('[image]' in json.dumps(sent[0])) is not image_sent
+
+
+@pytest.fixture
+def stored_files(tmp_path):
+    files_model = importlib.import_module('open_webui.models.files')
+    stored = []
+
+    def store(name, data, user_id):
+        path = tmp_path / name
+        path.write_bytes(data)
+        stored.append(f'{os.urandom(8).hex()}-{name}')
+        form = files_model.FileForm(id=stored[-1], filename=name, path=str(path), meta={'name': name})
+        asyncio.run(files_model.Files.insert_new_file(user_id, form))
+        return stored[-1]
+
+    yield store
+    for file_id in stored:
+        asyncio.run(files_model.Files.delete_file_by_id(file_id))
+
+
+@pytest.mark.parametrize(
+    ('author', 'chat_capabilities', 'summary_capabilities', 'media', 'read'),
+    [
+        (
+            'user-1',
+            {'audio_input': True},
+            None,
+            [{'type': 'input_audio', 'input_audio': {'data': 'SUQzLWF1ZGlv', 'format': 'mp3'}}],
+            ['clip.mp3', 'photo.png'],
+        ),
+        (
+            'user-1',
+            {'audio_input': True, 'video_input': True},
+            {},
+            [{'type': 'text', 'text': '[audio]'}, {'type': 'text', 'text': '[video]'}],
+            ['photo.png'],
+        ),
+        (
+            'other',
+            {'audio_input': True, 'video_input': True},
+            {'video_input': True},
+            [
+                {'type': 'text', 'text': '[audio]'},
+                {'type': 'video_url', 'video_url': {'url': 'data:video/mp4;base64,bXA0LXZpZGVv'}},
+            ],
+            ['clip.mp4', 'photo.png'],
+        ),
+    ],
+)
+def test_manual_compact_sends_uploaded_audio_and_video_as_the_chat_does(
+    monkeypatch, stored_files, author, chat_capabilities, summary_capabilities, media, read
+):
+    files_utils = importlib.import_module('open_webui.utils.files')
+    middleware = importlib.import_module('open_webui.utils.middleware')
+    uploads = {
+        name: (stored_files(name, data, author), content_type)
+        for name, data, content_type in (
+            ('clip.mp3', b'ID3-audio', 'audio/mpeg'),
+            ('clip.mp4', b'mp4-video', 'video/mp4'),
+            ('photo.png', b'png-image', 'image/png'),
+        )
+    }
+    attached = [
+        {'type': 'file', 'id': file_id, 'url': file_id, 'content_type': kind} for file_id, kind in uploads.values()
+    ]
+    messages = {
+        'u1': {'id': 'u1', 'parentId': None, 'user_id': author, 'role': 'user', 'content': 'listen', 'files': attached},
+        'a1': {'id': 'a1', 'parentId': 'u1', 'role': 'assistant', 'content': 'heard it'},
+    }
+    read_ids = []
+    read_file = files_utils.get_image_base64_from_file_id
+
+    async def reading(file_id, user=None):
+        read_ids.append(file_id)
+        return await read_file(file_id, user=user)
+
+    monkeypatch.setattr(files_utils, 'get_image_base64_from_file_id', reading)
+    monkeypatch.setattr(middleware, 'get_image_base64_from_file_id', reading)
+    monkeypatch.setattr(middleware.Users, 'get_users_by_user_ids', _get_users_among('other'))
+    models = {
+        name: {'id': name, 'info': {'meta': {'capabilities': capabilities}, 'params': {}}}
+        for name, capabilities in (('m', chat_capabilities), ('summary', summary_capabilities))
+        if capabilities is not None
+    }
+    summary_model = 'summary' if summary_capabilities is not None else None
+
+    result, sent = _compact_through_the_endpoint(monkeypatch, messages, 'a1', models, summary_model)
+
+    assert result['compacted'] is True
+    assert sent[0][0]['content'] == [
+        {'type': 'text', 'text': 'listen'},
+        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,cG5nLWltYWdl'}},
+        *media,
+    ]
+    assert sorted(read_ids) == sorted(uploads[name][0] for name in read)
+
+
+def test_manual_compact_sends_an_audio_only_message_as_its_audio(monkeypatch, stored_files):
+    file_id = stored_files('clip.wav', b'RIFF-wav-audio', 'user-1')
+    attached = [{'type': 'file', 'id': file_id, 'url': file_id, 'content_type': 'audio/wav'}]
+    messages = {
+        'u1': {'id': 'u1', 'parentId': None, 'role': 'user', 'content': '', 'files': attached},
+        'a1': {'id': 'a1', 'parentId': 'u1', 'role': 'assistant', 'content': 'heard it'},
+    }
+    models = {'m': {'id': 'm', 'info': {'meta': {'capabilities': {'audio_input': True}}, 'params': {}}}}
+
+    result, sent = _compact_through_the_endpoint(monkeypatch, messages, 'a1', models)
+
+    assert result['compacted'] is True
+    assert sent[0][0]['content'] == [
+        {'type': 'input_audio', 'input_audio': {'data': 'UklGRi13YXYtYXVkaW8=', 'format': 'wav'}}
+    ]
 
 
 async def _read_images_as_the_reader(form_data, user=None):
@@ -2143,68 +2069,33 @@ def _get_users_among(*known_ids):
 
 
 def test_manual_compact_reads_another_users_images_with_their_access(monkeypatch):
-    chats_router = importlib.import_module('open_webui.routers.chats')
     middleware = importlib.import_module('open_webui.utils.middleware')
     picture = [{'type': 'image', 'url': '/api/v1/files/picture/content'}]
     messages = {
         'u1': {'id': 'u1', 'parentId': None, 'user_id': 'other', 'role': 'user', 'content': 'theirs', 'files': picture},
         'a1': {'id': 'a1', 'parentId': 'u1', 'user_id': 'other', 'role': 'assistant', 'content': 'nice'},
-        'u2': {'id': 'u2', 'parentId': 'a1', 'user_id': 'user-1', 'role': 'user', 'content': 'mine', 'files': picture},
+        'u2': {'id': 'u2', 'parentId': 'a1', 'user_id': 'gone', 'role': 'user', 'content': 'lost', 'files': picture},
+        'a2': {'id': 'a2', 'parentId': 'u2', 'user_id': 'gone', 'role': 'assistant', 'content': 'ok'},
+        'u3': {'id': 'u3', 'parentId': 'a2', 'user_id': 'user-1', 'role': 'user', 'content': 'mine', 'files': picture},
+        'a3': {'id': 'a3', 'parentId': 'u3', 'user_id': 'user-1', 'role': 'assistant', 'content': 'done'},
     }
-    captured = {}
-
-    async def get_chat(*_args, **_kwargs):
-        return SimpleNamespace(id='chat', current_message_id='u2', chat={})
-
-    async def get_messages(_chat_id):
-        return copy.deepcopy(messages)
-
-    async def load_config():
-        return {'enable': True, 'prompt_template': '', 'transient_patterns': (), 'externalized_refs_enable': False}
-
-    async def none(*_args, **_kwargs):
-        return None
-
-    async def saved(*_args, **_kwargs):
-        return True
-
-    async def generate_summary(*args, **_kwargs):
-        captured['compacted'], captured['recent'] = args[4], args[5]
-        return 'summary'
-
-    monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
-    monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
-    monkeypatch.setattr(chats_router, 'has_active_runs', none)
-    monkeypatch.setattr(chats_router, 'publish_event', none)
-    monkeypatch.setattr(chats_router, 'check_model_access', none)
-    monkeypatch.setattr(compaction, '_load_config', load_config)
-    monkeypatch.setattr(compaction.ChatMessages, 'update_context_summary', saved)
-    monkeypatch.setattr(compaction, '_generate_summary', generate_summary)
     monkeypatch.setattr(middleware, 'convert_url_images_to_base64', _read_images_as_the_reader)
     monkeypatch.setattr(middleware.Users, 'get_users_by_user_ids', _get_users_among('other'))
-    request = SimpleNamespace(
-        state=SimpleNamespace(),
-        scope={'type': 'http', 'state': {}},
-        receive=None,
-        app=SimpleNamespace(state=SimpleNamespace(MODELS={'m': {'id': 'm', 'info': {}}}, redis=None)),
-    )
 
-    result = asyncio.run(
-        chats_router.compact_chat_by_id(
-            request, 'chat', chats_router.CompactChatForm(model='m'), SimpleNamespace(id='user-1', role='user'), None
-        )
-    )
+    result, sent = _compact_through_the_endpoint(monkeypatch, messages, 'a3', {'m': {'id': 'm', 'info': {}}})
 
     assert result['compacted'] is True
-    assert [message['content'] for message in captured['compacted'] + captured['recent']] == [
+    assert [message['content'] for message in sent[0][:-1]] == [
         [
             {'type': 'text', 'text': 'theirs'},
             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,other'}},
         ],
         'nice',
+        [{'type': 'text', 'text': 'lost'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,nobody'}}],
+        'ok',
         [{'type': 'text', 'text': 'mine'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,user-1'}}],
     ]
-    assert not any('user_id' in message or 'files' in message for message in captured['compacted'] + captured['recent'])
+    assert not any('user_id' in message or 'files' in message for message in sent[0])
 
 
 def test_manual_compact_nested_tip_only_is_too_short(monkeypatch):
@@ -4761,6 +4652,57 @@ def test_a_separate_summary_model_reads_the_messages_without_tools_or_system(mon
     assert read[:-1] == compaction._summary_provider_messages(_provider_messages(before['messages'])[1 : len(read)])
 
 
+@pytest.mark.parametrize(('summary_capabilities', 'noted'), [({}, True), ({'audio_input': True}, False)])
+def test_a_separate_summary_model_gets_a_note_for_audio_it_cannot_take(monkeypatch, summary_capabilities, noted):
+    _middleware, current = _shared_prefix_harness(monkeypatch, compaction_model='small')
+    audio = {'id': 'clip', 'type': 'file', 'content_type': 'audio/wav', 'url': '/api/v1/files/clip/content'}
+    current['history'] = [
+        {**message, 'files': [audio]} if message['id'] == 'u2' else message for message in _PREFIX_HISTORY
+    ]
+    models = {
+        'model': {'id': 'model'},
+        'small': {'id': 'small', 'info': {'meta': {'capabilities': summary_capabilities}}},
+    }
+
+    asyncio.run(
+        current['send'](
+            _quiet_config(token_threshold=600, token_cap=600), models=models, capabilities={'audio_input': True}
+        )
+    )
+
+    sent_audio = {'type': 'input_audio', 'input_audio': {'url': '/api/v1/files/clip/content'}}
+    read = [
+        part
+        for message in current['summaries'][0]['messages']
+        for part in message['content']
+        if isinstance(message['content'], list)
+    ]
+    assert (sent_audio in read) is not noted
+    assert ({'type': 'text', 'text': '[audio]'} in read) is noted
+
+
+def test_a_video_the_model_takes_counts_as_media_in_the_context_estimate(monkeypatch):
+    _middleware, current = _shared_prefix_harness(monkeypatch)
+    video = {'id': 'clip', 'type': 'file', 'content_type': 'video/mp4', 'url': '/api/v1/files/clip/content'}
+
+    def estimate(files):
+        current['history'] = [
+            {**message, 'files': files} if message['id'] == 'u2' else message for message in _PREFIX_HISTORY
+        ]
+        sent, state = asyncio.run(current['send'](_quiet_config(), capabilities={'video_input': True}))
+        return sent, state['context_usage']['tokens']
+
+    sent, with_video = estimate([video])
+    _, without = estimate([])
+
+    assert any(
+        isinstance(message['content'], list)
+        and {'type': 'video_url', 'video_url': {'url': '/api/v1/files/clip/content'}} in message['content']
+        for message in sent['messages']
+    )
+    assert with_video - without >= 1000
+
+
 @pytest.mark.parametrize('background', [False, True])
 def test_tool_round_summary_reads_the_round_it_folds_as_sent(monkeypatch, background):
     middleware = importlib.import_module('open_webui.utils.middleware')
@@ -5714,6 +5656,7 @@ def test_tool_stream_preserves_nested_checkpoint_and_append_only_legs(monkeypatc
             'params': {'tool_approval_mode': 'full'},
             'tools': tools,
         }
+        metadata.setdefault('enabled_filter_ids', [])
         ctx = {
             'request': SimpleNamespace(
                 state=SimpleNamespace(max_tool_call_iterations=5),
@@ -5985,6 +5928,7 @@ def _run_payload_leg(
     models=None,
     extra_form=None,
     knowledge=None,
+    capabilities=None,
 ):
     request = SimpleNamespace(
         state=SimpleNamespace(direct=False),
@@ -6014,7 +5958,7 @@ def _run_payload_leg(
     if files is not None:
         form_data['files'] = files
     form_data.update(extra_form or {})
-    model = {'id': 'model', 'info': {'meta': {'capabilities': {'file_context': file_context}}}}
+    model = {'id': 'model', 'info': {'meta': {'capabilities': {'file_context': file_context, **(capabilities or {})}}}}
     if knowledge is not None:
         model['info']['meta']['knowledge'] = knowledge
     return middleware.process_chat_payload(request, form_data, _payload_user(), metadata, model)
@@ -6192,6 +6136,42 @@ def test_resume_transforms_each_send_copy_once(monkeypatch):
         ('assistant', None),
         ('tool', 'result'),
     ]
+
+
+def test_resume_after_an_unavailable_tether_tool_keeps_the_question_as_the_latest_turn(monkeypatch):
+    middleware = importlib.import_module('open_webui.utils.middleware')
+
+    async def unavailable(**_kwargs):
+        return {'error': 'Tether is not connected', 'code': 'tether_unavailable'}, None
+
+    tool = {
+        'type': 'external',
+        'spec': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}},
+        'callable': unavailable,
+    }
+
+    async def get_tools(*_args, **_kwargs):
+        return {'lookup': tool}
+
+    async def get_filters(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr(middleware, 'get_tools', get_tools)
+    monkeypatch.setattr(middleware, 'get_filter_functions', get_filters)
+    monkeypatch.setattr(middleware, 'ENABLE_FUNCTIONS', True)
+    messages = [{'role': 'user', 'content': 'question'}]
+    stored = _approved_stored()
+    _payload_leg_patches(monkeypatch, middleware, refs_runtime=(False, 1000))
+    _payload_leg_drain(monkeypatch, middleware, stored, history=messages, stub_execute=False)
+
+    send, _metadata, _events, state = asyncio.run(
+        _run_payload_leg(middleware, messages, seeded_metadata={'user_message_id': 'u1'}, form_tool_ids=['my-tool'])
+    )
+
+    assert stored['output'][0]['execution_error'] == 'Error: Tether is not connected'
+    assert send['tool_choice'] == 'none'
+    assert send['messages'][-1]['content'] == middleware.FINAL_ANSWER_PROMPT
+    assert compaction.get_last_persistent_user_message(state['canonical_body']['messages']) == 'question'
 
 
 @pytest.mark.parametrize('checkpoint', [False, True])
@@ -6892,6 +6872,7 @@ def _stream_leg_ctx(metadata, *, compaction_enabled, refs=None, estimate=None):
         'messages': [{'role': 'user', 'content': 'start'}],
         'metadata': metadata,
     }
+    metadata.setdefault('enabled_filter_ids', [])
     ctx = {
         'request': SimpleNamespace(
             state=SimpleNamespace(max_tool_call_iterations=5),
@@ -8155,7 +8136,7 @@ def _run_outlet(monkeypatch, middleware, messages_map, outlet_filter):
         'request': request,
         'user': SimpleNamespace(id='user-1'),
         'model': {'id': 'model'},
-        'metadata': {'chat_id': 'chat', 'message_id': 'a2', 'filter_ids': []},
+        'metadata': {'chat_id': 'chat', 'message_id': 'a2', 'enabled_filter_ids': []},
         'event_emitter': emit,
         'event_caller': None,
     }
@@ -8770,6 +8751,7 @@ def _adoption_stream_ctx(tools, metadata, state=None):
         'messages': [{'role': 'user', 'content': 'start'}],
         'metadata': metadata,
     }
+    metadata.setdefault('enabled_filter_ids', [])
     ctx = {
         'request': SimpleNamespace(
             state=SimpleNamespace(max_tool_call_iterations=5),
@@ -10080,7 +10062,7 @@ def test_non_stream_response_prepends_adoption_record(monkeypatch):
         ],
     }
     ctx = {
-        'request': SimpleNamespace(state=SimpleNamespace()),
+        'request': SimpleNamespace(state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace(redis=None))),
         'form_data': {'model': 'model'},
         'user': SimpleNamespace(id='user-1', role='admin'),
         'metadata': metadata,
@@ -10123,6 +10105,7 @@ def test_copies_of_a_chat_keep_the_checkpoints_only_its_rows_hold(tmp_path, monk
     chats_model = importlib.import_module('open_webui.models.chats')
     chat_messages = importlib.import_module('open_webui.models.chat_messages')
     shared_chats = importlib.import_module('open_webui.models.shared_chats')
+    tags = importlib.import_module('open_webui.models.tags')
     chats_router = importlib.import_module('open_webui.routers.chats')
     socket_main = importlib.import_module('open_webui.socket.main')
     makers = {}
@@ -10133,7 +10116,7 @@ def test_copies_of_a_chat_keep_the_checkpoints_only_its_rows_hold(tmp_path, monk
     async def no_grants(*_args, **_kwargs):
         return []
 
-    for module in (chats_model, chat_messages, shared_chats):
+    for module in (chats_model, chat_messages, shared_chats, tags):
         monkeypatch.setattr(module, 'get_async_db_context', _sqlite_session_context(makers))
     monkeypatch.setattr(chats_model, 'get_async_db', _sqlite_session_context(makers))
     monkeypatch.setattr(chats_model.Chats, 'require_chat_creation_permission', _allow_chat_creation)
@@ -10143,7 +10126,7 @@ def test_copies_of_a_chat_keep_the_checkpoints_only_its_rows_hold(tmp_path, monk
     monkeypatch.setattr(chats_router, 'validate_access_grants', no_grants)
     monkeypatch.setattr(chats_router.AccessGrants, 'set_access_grants', no_grants)
     monkeypatch.setattr(chats_router.Config, 'get', _allow_chat_creation)
-    monkeypatch.setattr(socket_main, 'refresh_chat_access', _allow_chat_creation)
+    monkeypatch.setattr(socket_main, 'refresh_access', _allow_chat_creation)
     user = SimpleNamespace(id='user-1', role='admin', name='User')
     call = {'type': 'function_call', 'id': 'fc_1', 'call_id': 'call-1', 'name': 'lookup', 'arguments': '{}'}
     answer = {'type': 'message', 'id': 'msg_1', 'content': [{'type': 'output_text', 'text': 'answer'}]}
@@ -10176,7 +10159,13 @@ def test_copies_of_a_chat_keep_the_checkpoints_only_its_rows_hold(tmp_path, monk
         seen = {}
         try:
             async with engine.begin() as connection:
-                for table in (chats_model.Chat, chat_messages.ChatMessage, shared_chats.SharedChat):
+                for table in (
+                    chats_model.Chat,
+                    chat_messages.ChatMessage,
+                    shared_chats.SharedChat,
+                    tags.Tag,
+                    tags.ResourceTag,
+                ):
                     await connection.run_sync(table.__table__.create)
             for chat_id in ('fixed', 'live'):
                 await Chats.insert_new_chat(chat_id, 'user-1', chats_model.ChatForm(chat={'history': history}))
@@ -10916,6 +10905,9 @@ class _RecordingRedis:
 
     async def hmget(self, key, fields):
         return [None] * len(fields)
+
+    async def hvals(self, key):
+        return []
 
     async def smembers(self, key):
         return {'stream-task'}
@@ -12454,7 +12446,8 @@ def test_mid_turn_adoption_sends_again_the_hidden_context_it_folds(monkeypatch, 
     live_streams = []
 
     async def capture_stream_then_clear(redis, run_id):
-        live_streams.append(copy.deepcopy(runs.response_streams.get(run_id)))
+        stream = runs.response_streams.get(run_id)
+        live_streams.append(copy.deepcopy(runs.apply_response_stream_events(stream[0], stream[1:])))
         return await runs.clear_response_stream(redis, run_id)
 
     monkeypatch.setattr(middleware, 'save_response_stream', runs.save_response_stream)
@@ -12465,6 +12458,7 @@ def test_mid_turn_adoption_sends_again_the_hidden_context_it_folds(monkeypatch, 
     stream['replies'] = [stream['tool_response']('call-b', 'view_file'), stream['text_response']('done')]
     if tool_limit == 1:
         stream['replies'] = [stream['text_response']('done')]
+    metadata.setdefault('enabled_filter_ids', [])
     ctx = {
         'request': SimpleNamespace(
             state=SimpleNamespace(max_tool_call_iterations=tool_limit),
@@ -12911,6 +12905,7 @@ def test_legacy_code_interpreter_continuation_sends_again_the_hidden_context_it_
         for delta in deltas
     ]
     stream['replies'] = [code_legs[1], stream['text_response']('done')]
+    metadata.setdefault('enabled_filter_ids', [])
     ctx = {
         'request': SimpleNamespace(
             state=SimpleNamespace(),
@@ -13524,6 +13519,7 @@ def _responses_prefix_scenario(monkeypatch):
         return update
 
     monkeypatch.setattr(middleware.Chats, 'upsert_message_to_chat_by_id_and_message_id', save)
+    metadata.setdefault('enabled_filter_ids', [])
     ctx = {
         'request': SimpleNamespace(
             state=SimpleNamespace(max_tool_call_iterations=2),

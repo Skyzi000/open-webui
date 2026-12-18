@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onMount, onDestroy, tick } from 'svelte';
 	import dayjs from 'dayjs';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
@@ -100,7 +101,7 @@
 		error = false;
 		try {
 			const result = await getSessionTrace(
-				localStorage.token,
+				getAccessToken(),
 				session.id,
 				scope,
 				page * 50,
@@ -238,7 +239,7 @@
 						.locale($i18n.language)
 						.format('MMM D, YYYY · HH:mm')}</span
 				>{/if}
-			{#if session.kind === 'subagent'}<span>{$i18n.t('Sub-agent')}</span>{/if}
+			{#if session.kind === 'subagent'}<span>{$i18n.t('Subagent')}</span>{/if}
 		</div>
 		<dl class="flex flex-wrap items-baseline gap-x-4 gap-y-1 mb-3">
 			<div class="flex gap-1.5">

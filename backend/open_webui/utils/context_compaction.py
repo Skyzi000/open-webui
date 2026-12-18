@@ -28,6 +28,7 @@ from open_webui.utils.misc import (
     get_content_from_message,
     get_message_list,
     is_empty_reply,
+    strip_empty_content_blocks,
 )
 from open_webui.utils.payload import apply_params_to_form_data
 from open_webui.utils.task import (
@@ -61,7 +62,7 @@ _TOKEN_MESSAGE_KEYS = (
     'reasoning_details',
     'thinking',
 )
-_MEDIA_PART_TYPES = {'file', 'image', 'image_url', 'input_audio', 'input_file', 'input_image'}
+_MEDIA_PART_TYPES = {'file', 'image', 'image_url', 'input_audio', 'input_file', 'input_image', 'video_url'}
 _BOUNDARY_KEY = '_open_webui_context_compaction_boundary'
 CONTEXT_COMPACTION_USAGE_ANCHOR_KEY = '_open_webui_context_compaction_usage_anchor'
 CONTEXT_COMPACTION_TRANSIENT_MARKER_KEY = '_open_webui_context_compaction_transient'
@@ -727,8 +728,20 @@ def _has_new_compaction_content(messages: list[dict], state: dict) -> bool:
     )
 
 
-def _image_parts_as_text(messages: list[dict]) -> list[dict]:
-    notes = {'image_url': {'type': 'text', 'text': '[image]'}, 'input_image': {'type': 'input_text', 'text': '[image]'}}
+_MEDIA_PART_NOTES = {
+    'image_url': ('vision', True, {'type': 'text', 'text': '[image]'}),
+    'input_image': ('vision', True, {'type': 'input_text', 'text': '[image]'}),
+    'input_audio': ('audio_input', False, {'type': 'text', 'text': '[audio]'}),
+    'video_url': ('video_input', False, {'type': 'text', 'text': '[video]'}),
+}
+
+
+def _unsupported_media_as_text(messages: list[dict], capabilities: dict) -> list[dict]:
+    notes = {
+        part_type: note
+        for part_type, (capability, default, note) in _MEDIA_PART_NOTES.items()
+        if not capabilities.get(capability, default)
+    }
 
     def part(item):
         return dict(notes[item['type']]) if isinstance(item, dict) and item.get('type') in notes else item
@@ -2002,8 +2015,9 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
     if not compacted_source or not recent_source:
         return {'ok': True, 'compacted': False, 'reason': 'too_short'}
     model = models.get(model_id, {})
+    capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
     compacted_messages, recent_messages = await asyncio.gather(
-        _completed_turn_provider_messages(compacted_source, user, model),
+        _completed_turn_provider_messages(compacted_source, user, model, media_capabilities=capabilities),
         _completed_turn_provider_messages(recent_source, user, model),
     )
     if not compacted_messages or not recent_messages:
@@ -2048,10 +2062,10 @@ async def _completed_turn_provider_messages(
     user: Any,
     model: dict,
     include_file_context: bool = False,
+    media_capabilities: dict | None = None,
 ) -> list[dict]:
     from open_webui.utils.middleware import (
         apply_message_user_access,
-        convert_url_images_to_base64,
         get_reasoning_format,
         inject_message_file_images,
         process_messages_with_output,
@@ -2071,10 +2085,17 @@ async def _completed_turn_provider_messages(
         )
         return sanitize_tool_pairs(prepared)
 
-    prepared = await asyncio.to_thread(lambda: inject_message_file_images(copy.deepcopy(messages)))
-    await apply_message_user_access([message for message in prepared if 'user_id' in message], user)
-    prepared = await asyncio.to_thread(prepare, prepared)
-    return (await convert_url_images_to_base64({'messages': prepared}, user=user))['messages']
+    prepared = await asyncio.to_thread(lambda: inject_message_file_images(copy.deepcopy(messages), media_capabilities))
+    summary_resolves_user_messages = media_capabilities is not None
+    await apply_message_user_access(
+        [
+            message
+            for message in prepared
+            if 'user_id' in message and not (summary_resolves_user_messages and message.get('role') == 'user')
+        ],
+        user,
+    )
+    return await asyncio.to_thread(prepare, prepared)
 
 
 async def _completed_turn_checkpoint(
@@ -2736,6 +2757,7 @@ async def _generate_summary(
     prefix_body: dict | None = None,
 ) -> str:
     from open_webui.utils.chat import generate_chat_completion
+    from open_webui.utils.middleware import apply_message_user_access, convert_url_images_to_base64
     from open_webui.utils.models import add_tether_model
 
     models = await add_tether_model(request, user, model_id, models)
@@ -2850,10 +2872,15 @@ async def _generate_summary(
             key: value for key, value in system_model_params.items() if value is not None and value != ''
         }
         system_model_params = _inherit_model_max_tokens(system_model_params, models[compaction_model_id])
-        payload_messages = _summary_provider_messages(summary_messages)
         task_capabilities = models[compaction_model_id].get('info', {}).get('meta', {}).get('capabilities') or {}
-        if compaction_model_id != model_id and not task_capabilities.get('vision', True):
-            payload_messages = _image_parts_as_text(payload_messages)
+        if compaction_model_id != model_id:
+            summary_messages = _unsupported_media_as_text(summary_messages, task_capabilities)
+        if prefix_body is None and not legacy_transcript_prompt:
+            await apply_message_user_access([message for message in summary_messages if 'user_id' in message], user)
+            summary_messages = strip_empty_content_blocks(
+                (await convert_url_images_to_base64({'messages': summary_messages}, user=user))['messages']
+            )
+        payload_messages = _summary_provider_messages(summary_messages)
         payload = {
             'model': compaction_model_id,
             'messages': payload_messages,
