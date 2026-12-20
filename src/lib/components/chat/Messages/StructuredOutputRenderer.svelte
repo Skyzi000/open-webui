@@ -229,7 +229,7 @@
 										{chatId}
 										{messageId}
 										content={detailToken.text}
-										{done}
+										done={done || detailToken.attributes?.done === 'true'}
 										{allowEmbeds}
 										{save}
 										{preview}
@@ -348,7 +348,7 @@
 							{chatId}
 							{messageId}
 							content={detailToken.text}
-							{done}
+							done={done || detailToken.attributes?.done === 'true'}
 							{allowEmbeds}
 							{save}
 							{preview}

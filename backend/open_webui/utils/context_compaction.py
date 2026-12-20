@@ -2801,6 +2801,7 @@ async def _generate_summary(
         recent_messages = all_messages[len(compacted_messages) :]
 
     summary_prompt_template = custom_prompt or DEFAULT_CONTEXT_COMPACTION_PROMPT
+    summary_prompt_template = await prompt_template(summary_prompt_template, user)
     prompt_compacted_messages = compacted_messages
     prompt_all_messages = [*prompt_compacted_messages, *recent_messages]
     prompt = replace_prompt_variable(
@@ -2827,7 +2828,6 @@ async def _generate_summary(
         prompt = prompt_variables_template(prompt, {'{{PREVIOUS_SUMMARY}}': previous_summary or ''})
     if legacy_transcript_prompt and previous_summary and '{{PREVIOUS_SUMMARY}}' not in custom_prompt:
         prompt = f'{render_summary_message(previous_summary, previous_summary_meta)["content"]}\n\n{prompt}'
-    prompt = await prompt_template(prompt, user)
 
     shared_prefix = (
         prefix_body is not None and not legacy_transcript_prompt and compaction_model_id == prefix_body.get('model')

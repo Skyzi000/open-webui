@@ -3084,8 +3084,9 @@ async def process_chat_payload(request, form_data, user, metadata, model, *, mod
     )
     form_data['messages'] = sanitize_tool_pairs(form_data['messages'])
 
+    # Channel prompts quote other members' messages, so they never get this user's variables.
     system_message = get_system_message(form_data.get('messages', []))
-    if system_message:  # Chat Controls/User Settings
+    if system_message and not chat_id.startswith('channel:'):  # Chat Controls/User Settings
         try:
             form_data = await apply_system_prompt_to_body(
                 system_message.get('content'), form_data, metadata, user, replace=True

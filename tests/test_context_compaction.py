@@ -1846,10 +1846,8 @@ def test_manual_compact_excludes_tip_tool_round_from_summary_input(monkeypatch):
     assert [message.get('tool_call_id') for message in expanded if message.get('role') == 'tool'] == ['call-1']
 
 
-def _compact_through_the_endpoint(monkeypatch, messages, current_id, models, summary_model=None):
+def _stub_compact_endpoint_chat(monkeypatch, messages, current_id, prompt_template=''):
     chats_router = importlib.import_module('open_webui.routers.chats')
-    chat_module = importlib.import_module('open_webui.utils.chat')
-    sent = []
 
     async def get_chat(*_args, **_kwargs):
         return SimpleNamespace(id='chat', current_message_id=current_id, chat={})
@@ -1858,13 +1856,32 @@ def _compact_through_the_endpoint(monkeypatch, messages, current_id, models, sum
         return copy.deepcopy(messages)
 
     async def load_config():
-        return {'enable': True, 'prompt_template': '', 'transient_patterns': (), 'externalized_refs_enable': False}
+        return {
+            'enable': True,
+            'prompt_template': prompt_template,
+            'transient_patterns': (),
+            'externalized_refs_enable': False,
+        }
 
     async def none(*_args, **_kwargs):
         return None
 
     async def saved(*_args, **_kwargs):
         return True
+
+    monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
+    monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
+    monkeypatch.setattr(chats_router, 'publish_event', none)
+    monkeypatch.setattr(chats_router, 'check_model_access', none)
+    monkeypatch.setattr(compaction, '_load_config', load_config)
+    monkeypatch.setattr(compaction.ChatMessages, 'update_context_summary', saved)
+    return chats_router
+
+
+def _compact_through_the_endpoint(monkeypatch, messages, current_id, models, summary_model=None):
+    chats_router = _stub_compact_endpoint_chat(monkeypatch, messages, current_id)
+    chat_module = importlib.import_module('open_webui.utils.chat')
+    sent = []
 
     async def get_many(*_keys):
         return {'chat.context_compaction.model': summary_model} if summary_model else {}
@@ -1876,13 +1893,6 @@ def _compact_through_the_endpoint(monkeypatch, messages, current_id, models, sum
         sent.append(form_data['messages'])
         return {'choices': [{'message': {'content': 'summary'}, 'finish_reason': 'stop'}]}
 
-    monkeypatch.setattr(chats_router.Chats, 'get_chat_by_id_and_user_id', get_chat)
-    monkeypatch.setattr(chats_router.Chats, 'get_messages_map_by_chat_id', get_messages)
-    monkeypatch.setattr(chats_router, 'publish_event', none)
-    monkeypatch.setattr(chats_router, 'check_model_access', none)
-    monkeypatch.setattr(compaction, '_load_config', load_config)
-    monkeypatch.setattr(compaction.Chats, 'get_messages_map_by_chat_id', get_messages)
-    monkeypatch.setattr(compaction.ChatMessages, 'update_context_summary', saved)
     monkeypatch.setattr(compaction.Config, 'get_many', staticmethod(get_many))
     monkeypatch.setattr(compaction, 'prompt_template', prompt)
     monkeypatch.setattr(chat_module, 'generate_chat_completion', generate)
@@ -2096,6 +2106,51 @@ def test_manual_compact_reads_another_users_images_with_their_access(monkeypatch
         [{'type': 'text', 'text': 'mine'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,user-1'}}],
     ]
     assert not any('user_id' in message or 'files' in message for message in sent[0])
+
+
+@pytest.mark.parametrize(
+    ('template', 'head'),
+    [
+        (
+            'Write for {{USER_NAME}}.\nPrevious: {{PREVIOUS_SUMMARY}}\nLast: {{prompt}}\n{{MESSAGES}}',
+            'Write for Alice.\nPrevious: earlier {{USER_NAME}}\nLast: latest {{USER_NAME}}\n',
+        ),
+        (
+            'Write for {{USER_NAME}}.\n{{MESSAGES}}',
+            '<auto_compaction_context><instruction>This is background from earlier turns. Use it for continuity; '
+            'do not answer it as a new request.</instruction><checkpoint_summary><![CDATA[earlier {{USER_NAME}}]]>'
+            '</checkpoint_summary></auto_compaction_context>\n\nWrite for Alice.\n',
+        ),
+    ],
+    ids=['previous-summary-variable', 'previous-summary-prepended'],
+)
+def test_manual_compact_fills_user_variables_only_in_the_summary_template(monkeypatch, template, head):
+    from test_chat_routing import _install_task_wire_harness, _task_wire_request
+
+    users = importlib.import_module('open_webui.models.users')
+    messages = _tool_round_tip_messages()
+    messages['u1'].update(content='quoted {{USER_NAME}} on {{CURRENT_DATE}}', contextSummary='earlier {{USER_NAME}}')
+    messages['a1']['output'] = messages['a2'].pop('output')
+    messages['a1']['output'][0]['arguments'] = '{"q": "{{USER_EMAIL}}"}'
+    messages['u2']['content'] = 'latest {{USER_NAME}}'
+    chats_router = _stub_compact_endpoint_chat(monkeypatch, messages, 'a2', template)
+    wire = _install_task_wire_harness(monkeypatch)
+    request = _task_wire_request('m', {})
+    request.app.state.redis = None
+    user = users.UserModel(
+        id='user-1', role='admin', email='alice@test', name='Alice', last_active_at=0, updated_at=0, created_at=0
+    )
+
+    result = asyncio.run(
+        chats_router.compact_chat_by_id(request, 'chat', chats_router.CompactChatForm(model='m'), user, None)
+    )
+
+    assert result['compacted'] is True
+    [prompt] = [message['content'] for message in wire[0]['messages']]
+    assert prompt.startswith(head + 'USER: quoted {{USER_NAME}} on {{CURRENT_DATE}}\nASSISTANT: ')
+    assert '{\\"q\\": \\"{{USER_EMAIL}}\\"}' in prompt
+    assert prompt.endswith('\nTOOL: tool result\nUSER: latest {{USER_NAME}}\nASSISTANT: final')
+    assert prompt.count('Alice') == 1
 
 
 def test_manual_compact_nested_tip_only_is_too_short(monkeypatch):
